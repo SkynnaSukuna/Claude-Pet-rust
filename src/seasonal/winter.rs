@@ -10,12 +10,13 @@ const MAX_SNOWBALLS: usize = 8;
 const MAX_SNOWMEN: usize = 8;
 const BALL_MASS: f32 = 1.2;
 const BOULDER_MASS: f32 = 8.0;
+const SNOWMAN_BALL_MASSES: [f32; 2] = [BOULDER_MASS, 4.5];
 const GATHER_RADIUS: f32 = 46.0;
 const CLEANER_INTERVAL: f32 = 180.0;
 const SNOWMAN_REST: f32 = 22.0;
 const SNOWMAN_MELT_DELAY: f32 = 75.0;
 const SNOWMAN_MELT_TIME: f32 = 25.0;
-const SNOWMAN_HIT_HEIGHT: f32 = 112.0;
+const SNOWMAN_HIT_HEIGHT: f32 = 88.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stage {
@@ -135,7 +136,7 @@ impl Winter {
             rolling_mass: 0.0,
             rolling_x: 0.0,
             stack_x: None,
-            boulders: Vec::with_capacity(3),
+            boulders: Vec::with_capacity(SNOWMAN_BALL_MASSES.len()),
             snowballs: Vec::with_capacity(MAX_SNOWBALLS),
             snowmen: Vec::with_capacity(MAX_SNOWMEN),
             cleaner: Cleaner::new(CLEANER_INTERVAL),
@@ -176,13 +177,14 @@ impl Winter {
                 && pointer.y.is_finite()
             {
                 let id = self.take_object_id();
+                let (vx, vy) = cursor_throw_velocity(pointer, dt);
                 self.snowballs.push(Snowball {
                     id,
                     manual: true,
                     x: pointer.x.clamp(4.0, (self.width - 4.0).max(4.0)),
                     y: pointer.y.clamp(4.0, (self.floor - 4.0).max(4.0)),
-                    vx: cursor_throw_vx(pointer.dx, dt),
-                    vy: cursor_throw_vy(pointer.dy, dt),
+                    vx,
+                    vy,
                     mass: 0.0,
                     splash: 0.0,
                 });
@@ -226,7 +228,7 @@ impl Winter {
             return None;
         }
 
-        if self.stage == Stage::Boulders && self.boulders.len() >= 3 {
+        if self.stage == Stage::Boulders && self.boulders.len() >= SNOWMAN_BALL_MASSES.len() {
             let site = self.stack_x.unwrap_or(pet.x);
             let boulders_arrived = self
                 .boulders
@@ -297,10 +299,11 @@ impl Winter {
             }
             Stage::Boulders => {
                 self.rolling_x = pet.x;
-                let needed = (BOULDER_MASS - self.rolling_mass).max(0.0);
+                let needed =
+                    (SNOWMAN_BALL_MASSES[self.boulders.len()] - self.rolling_mass).max(0.0);
                 let gathered = field.gather(pet.x, gather_radius, (2.2 * dt).min(needed));
                 self.rolling_mass += gathered;
-                if self.rolling_mass + 0.0001 >= BOULDER_MASS {
+                if self.rolling_mass + 0.0001 >= SNOWMAN_BALL_MASSES[self.boulders.len()] {
                     let site = *self.stack_x.get_or_insert(pet.x);
                     let id = self.take_object_id();
                     self.boulders.push(Boulder {
@@ -310,7 +313,7 @@ impl Winter {
                         mass: self.rolling_mass,
                     });
                     self.rolling_mass = 0.0;
-                    if self.boulders.len() >= 3 {
+                    if self.boulders.len() >= SNOWMAN_BALL_MASSES.len() {
                         return Some(PetRequest::at(
                             clamp_target(site, pet.width, self.width),
                             self.floor,
@@ -363,16 +366,18 @@ impl Winter {
                 0xffbddce9,
             );
         }
-        for (index, boulder) in self.boulders.iter().enumerate() {
-            draw_boulder(canvas, boulder.x, self.floor - index as f32 * 2.0, 20.0);
+        for boulder in &self.boulders {
+            draw_boulder(canvas, boulder.x, self.floor, boulder_radius(boulder.mass));
         }
         if self.rolling_mass > 0.0 {
-            let growth = (self.rolling_mass / BOULDER_MASS).clamp(0.0, 1.0);
+            let target_mass =
+                SNOWMAN_BALL_MASSES[self.boulders.len().min(SNOWMAN_BALL_MASSES.len() - 1)];
+            let growth = (self.rolling_mass / target_mass).clamp(0.0, 1.0);
             draw_boulder(
                 canvas,
                 self.rolling_x,
-                self.floor - (7.0 + growth * 14.0),
-                7.0 + growth * 14.0,
+                self.floor,
+                7.0 + growth * (boulder_radius(target_mass) - 7.0),
             );
         }
         for snowman in &self.snowmen {
@@ -697,20 +702,21 @@ impl Winter {
     }
 }
 
-fn cursor_throw_vx(dx: f32, dt: f32) -> f32 {
-    if !dx.is_finite() {
-        return 0.0;
-    }
+fn cursor_throw_velocity(pointer: super::Pointer, dt: f32) -> (f32, f32) {
     let sample_dt = if dt.is_finite() { dt.max(0.008) } else { 0.008 };
-    (dx / sample_dt * 0.9).clamp(-650.0, 650.0)
-}
-
-fn cursor_throw_vy(dy: f32, dt: f32) -> f32 {
-    if !dy.is_finite() {
-        return -480.0;
+    let (vx, vy) = pointer
+        .throw_velocity
+        .unwrap_or((pointer.dx / sample_dt, pointer.dy / sample_dt));
+    if !vx.is_finite() || !vy.is_finite() {
+        return (0.0, 0.0);
     }
-    let sample_dt = if dt.is_finite() { dt.max(0.008) } else { 0.008 };
-    (-480.0 + dy / sample_dt * 0.8).clamp(-1050.0, 280.0)
+    let speed = vx.hypot(vy);
+    if !speed.is_finite() || speed <= f32::EPSILON {
+        return (0.0, 0.0);
+    }
+    // Preserve the gesture angle, including horizontal and downward throws.
+    let gain = 0.9_f32.min(1100.0 / speed);
+    (vx * gain, vy * gain)
 }
 
 fn finite_dimension(value: f32, fallback: f32) -> f32 {
@@ -731,305 +737,128 @@ fn clamp_target(x: f32, pet_width: f32, width: f32) -> f32 {
     x.clamp(inset, (width - inset).max(inset))
 }
 
+// The same small block sprite is used while rolling and after stacking.
+// Its silhouette and three snow colours never switch to a smooth renderer.
+const SNOW_BALL_ART: [&str; 11] = [
+    "....ooo....",
+    "..ooWWWoo..",
+    ".oWHWWWSSo.",
+    ".oWWWWWSSo.",
+    "oWWWWWWSSSo",
+    "oWWWWWSSSSo",
+    "oWWWWSSSSSo",
+    ".oSSSSSSSo.",
+    ".oSSSSSSSo.",
+    "..ooSSSoo..",
+    "....ooo....",
+];
+const SNOW_OUTLINE: u32 = 0xffaacddd;
+const SNOW_WHITE: u32 = 0xfff5fbff;
+const SNOW_SHADE: u32 = 0xffd5eaf4;
+
+fn boulder_radius(mass: f32) -> f32 {
+    22.0 * (mass / BOULDER_MASS).max(0.0).sqrt()
+}
+
+fn snow_ball_size(radius: f32) -> f32 {
+    11.0 * (radius * 2.0 / 11.0).round().max(1.0)
+}
+
 fn draw_boulder(canvas: &mut Canvas<'_>, x: f32, bottom: f32, radius: f32) {
-    canvas.disc(x, bottom - radius, radius, 0xffe8f5fb);
-    canvas.disc(
-        x - radius * 0.3,
-        bottom - radius * 1.2,
-        radius * 0.43,
-        0xfffaffff,
-    );
-    canvas.rect(
-        x - radius * 0.56,
-        bottom - 2.0,
-        radius * 1.12,
-        2.0,
-        0xffbddae8,
-    );
+    let cell = snow_ball_size(radius) / 11.0;
+    let left = (x - cell * 5.5).round();
+    let top = (bottom - cell * 11.0).round();
+    for (row, line) in SNOW_BALL_ART.iter().enumerate() {
+        for (col, pixel) in line.bytes().enumerate() {
+            let color = match pixel {
+                b'o' => SNOW_OUTLINE,
+                b'W' => SNOW_WHITE,
+                b'S' => SNOW_SHADE,
+                b'H' => 0xffffffff,
+                _ => continue,
+            };
+            canvas.detail_rect(
+                left + col as f32 * cell,
+                top + row as f32 * cell,
+                cell,
+                cell,
+                color,
+            );
+        }
+    }
 }
 
 fn draw_snowman(canvas: &mut Canvas<'_>, x: f32, floor: f32, mass: f32, age: f32) {
-    let melt = if age <= SNOWMAN_MELT_DELAY {
-        1.0
-    } else {
-        (1.0 - (age - SNOWMAN_MELT_DELAY) / SNOWMAN_MELT_TIME).clamp(0.0, 1.0)
-    };
+    let melt = (1.0 - (age - SNOWMAN_MELT_DELAY).max(0.0) / SNOWMAN_MELT_TIME).clamp(0.0, 1.0);
     if melt <= 0.0 {
         return;
     }
-    let scale = (mass / (BOULDER_MASS * 3.0)).clamp(0.95, 1.35) * melt;
-    let base_r = 22.0 * scale;
-    let middle_r = 16.0 * scale;
-    let head_r = 12.0 * scale;
-    let base_bottom = floor - 1.0;
-    let middle_bottom = base_bottom - base_r * 1.48;
-    let head_bottom = middle_bottom - middle_r * 1.5;
-    let head_center = head_bottom - head_r;
-    let head_top = head_center - head_r;
-    let middle_center = middle_bottom - middle_r;
+    let scale = (mass / SNOWMAN_BALL_MASSES.iter().sum::<f32>())
+        .sqrt()
+        .clamp(0.8, 1.2)
+        * melt;
+    let base_radius = boulder_radius(SNOWMAN_BALL_MASSES[0]) * scale;
+    let head_radius = boulder_radius(SNOWMAN_BALL_MASSES[1]) * scale;
+    let base_size = snow_ball_size(base_radius);
+    let head_size = snow_ball_size(head_radius);
+    let cell = (base_size / 11.0).max(1.0);
+    let head_bottom = floor - base_size + head_size * 0.2;
+    let head_top = head_bottom - head_size;
+    let arm_y = floor - base_size * 0.65;
+    let ink = 0xff293e53;
+    let red = 0xffc84958;
 
-    // Little twig arms sit behind the body so they look tucked into the snow.
-    draw_twig(
-        canvas,
-        x - middle_r * 0.72,
-        middle_center + 1.0 * scale,
-        -1.0,
-        scale,
-    );
-    draw_twig(
-        canvas,
-        x + middle_r * 0.72,
-        middle_center + 1.0 * scale,
-        1.0,
-        scale,
-    );
-
-    // Three carefully shaded balls, each with a fine outline and a cold shadow.
-    draw_snow_sphere(canvas, x, base_bottom, base_r);
-    draw_snow_sphere(canvas, x, middle_bottom, middle_r);
-    draw_snow_sphere(canvas, x, head_bottom, head_r);
-
-    // A few tiny ice glints make the smooth snow read as freshly packed.
-    canvas.detail_rect(
-        x - base_r * 0.58,
-        base_bottom - base_r * 1.42,
-        3.0 * scale,
-        1.0 * scale,
-        0xffffffff,
-    );
-    canvas.detail_rect(
-        x - base_r * 0.64,
-        base_bottom - base_r * 1.34,
-        1.0 * scale,
-        2.0 * scale,
-        0xffd9f4ff,
-    );
-    canvas.detail_rect(
-        x + middle_r * 0.42,
-        middle_bottom - middle_r * 1.25,
-        2.0 * scale,
-        1.0 * scale,
-        0xffffffff,
-    );
-
-    // A warm little knitted cap with a clean brim and a soft pom-pom.
-    let hat_top = head_top - 9.0 * scale;
-    canvas.detail_rect(
-        x - 11.0 * scale,
-        head_top - 2.0 * scale,
-        22.0 * scale,
-        3.0 * scale,
-        0xff24364f,
-    );
-    canvas.detail_rect(
-        x - 8.0 * scale,
-        hat_top,
-        16.0 * scale,
-        10.0 * scale,
-        0xff315d88,
-    );
-    canvas.detail_rect(
-        x - 9.0 * scale,
-        hat_top + 6.0 * scale,
-        18.0 * scale,
-        3.0 * scale,
-        0xffc84958,
-    );
-    canvas.detail_rect(
-        x - 6.0 * scale,
-        hat_top + 7.0 * scale,
-        12.0 * scale,
-        1.0 * scale,
-        0xfff28b86,
-    );
-    canvas.detail_disc(
-        x + 7.0 * scale,
-        hat_top + 1.0 * scale,
-        3.0 * scale,
-        0xfff8fdff,
-    );
-    canvas.detail_rect(
-        x + 6.0 * scale,
-        hat_top,
-        1.0 * scale,
-        2.0 * scale,
-        0xffffffff,
-    );
-
-    // Friendly face: bright eyes, soft cheeks, a tapered carrot and a smile.
-    let eye_y = head_center - 1.0 * scale;
-    canvas.detail_disc(x - 4.2 * scale, eye_y, 1.55 * scale, 0xff213449);
-    canvas.detail_disc(x + 3.0 * scale, eye_y, 1.55 * scale, 0xff213449);
-    canvas.detail_rect(
-        x - 4.8 * scale,
-        eye_y - 1.0 * scale,
-        1.0 * scale,
-        1.0 * scale,
-        0xffffffff,
-    );
-    canvas.detail_rect(
-        x + 2.4 * scale,
-        eye_y - 1.0 * scale,
-        1.0 * scale,
-        1.0 * scale,
-        0xffffffff,
-    );
-    canvas.detail_disc(
-        x - 7.6 * scale,
-        head_center + 3.5 * scale,
-        2.0 * scale,
-        0xffffb5b2,
-    );
-    canvas.detail_disc(
-        x + 6.5 * scale,
-        head_center + 3.5 * scale,
-        2.0 * scale,
-        0xffffb5b2,
-    );
-    canvas.detail_rect(
-        x + 1.0 * scale,
-        head_center + 1.0 * scale,
-        7.0 * scale,
-        2.0 * scale,
-        0xffffa452,
-    );
-    canvas.detail_rect(
-        x + 6.0 * scale,
-        head_center + 1.5 * scale,
-        3.0 * scale,
-        1.0 * scale,
-        0xffe77b45,
-    );
-    for offset in [-2.0_f32, 0.0, 2.0, 4.0] {
-        canvas.detail_rect(
-            x + offset * scale,
-            head_center + 6.0 * scale,
-            1.0 * scale,
-            1.0 * scale,
-            0xff596b7b,
+    // Four-pixel twigs sit behind the very same rolled snowballs.
+    for side in [-1.0, 1.0] {
+        canvas.line(
+            x + side * base_size * 0.36,
+            arm_y,
+            x + side * base_size * 0.75,
+            arm_y - cell * 2.0,
+            cell,
+            0xff79553d,
+        );
+        canvas.line(
+            x + side * base_size * 0.65,
+            arm_y - cell,
+            x + side * base_size * 0.65,
+            arm_y - cell * 3.0,
+            cell,
+            0xff79553d,
         );
     }
+    draw_boulder(canvas, x, floor, base_radius);
+    draw_boulder(canvas, x, head_bottom, head_radius);
 
-    // A layered cranberry scarf wraps the neck and trails down one side.
-    let scarf_y = middle_bottom - middle_r * 1.06;
-    canvas.detail_rect(
-        x - 13.0 * scale,
+    // Cap, scarf, coal and carrot keep the same chunky pixel scale.
+    let mut block = |left: f32, top: f32, wide: f32, high: f32, color: u32| {
+        canvas.detail_rect(
+            left.round(),
+            top.round(),
+            (wide * cell).round().max(1.0),
+            (high * cell).round().max(1.0),
+            color,
+        );
+    };
+    block(x - cell * 2.0, head_top - cell * 2.0, 4.0, 2.0, 0xff315d88);
+    block(x - cell * 3.0, head_top - cell * 0.5, 6.0, 1.0, ink);
+    block(x + cell, head_top - cell * 2.5, 1.0, 1.0, SNOW_WHITE);
+    let eyes_y = head_top + head_size * 0.36;
+    block(x - cell * 1.6, eyes_y, 1.0, 1.0, ink);
+    block(x + cell * 0.7, eyes_y, 1.0, 1.0, ink);
+    block(x, eyes_y + cell, 2.0, 1.0, 0xffffa452);
+    block(x - cell * 0.8, eyes_y + cell * 2.0, 2.0, 0.5, ink);
+    let scarf_y = head_bottom - cell;
+    block(
+        x - head_size * 0.44,
         scarf_y,
-        26.0 * scale,
-        4.0 * scale,
-        0xff9f354d,
-    );
-    canvas.detail_rect(
-        x - 11.0 * scale,
-        scarf_y,
-        20.0 * scale,
-        1.0 * scale,
-        0xfff1767d,
-    );
-    canvas.detail_rect(
-        x + 6.0 * scale,
-        scarf_y + 3.0 * scale,
-        5.0 * scale,
-        11.0 * scale,
-        0xffc84958,
-    );
-    canvas.detail_rect(
-        x + 6.0 * scale,
-        scarf_y + 11.0 * scale,
-        5.0 * scale,
-        2.0 * scale,
-        0xff9f354d,
-    );
-    canvas.detail_rect(
-        x + 7.0 * scale,
-        scarf_y + 5.0 * scale,
-        1.0 * scale,
-        4.0 * scale,
-        0xfff28b86,
-    );
-
-    // Three little coal buttons follow the curve of the belly.
-    for (offset, button_scale) in [(-0.6_f32, 1.0_f32), (-0.35, 0.95), (0.05, 0.9)] {
-        canvas.detail_disc(
-            x + 2.0 * scale,
-            middle_center + offset * middle_r,
-            button_scale * scale,
-            0xff33495f,
-        );
-    }
-    canvas.detail_disc(
-        x + 3.0 * scale,
-        base_bottom - base_r * 0.48,
-        1.0 * scale,
-        0xff405b70,
-    );
-}
-
-fn draw_snow_sphere(canvas: &mut Canvas<'_>, x: f32, bottom: f32, radius: f32) {
-    let rows = radius.ceil() as i32;
-    for row in -rows..=rows {
-        let dy = row as f32 + 0.5;
-        if dy.abs() >= radius {
-            continue;
-        }
-        let half = (radius * radius - dy * dy).sqrt();
-        let y = bottom - radius + dy;
-        // One cool outline, inset by a pixel for a crisp rounded silhouette.
-        canvas.detail_rect(x - half - 1.0, y, (half + 1.0) * 2.0, 1.0, 0xffafc9d8);
-        if half <= 1.0 {
-            continue;
-        }
-        let inside = half - 1.0;
-        let shade = if dy > radius * 0.48 {
-            0xffc8deea
-        } else if dy > radius * 0.05 {
-            0xffe3f1f7
-        } else {
-            0xfff5fbff
-        };
-        canvas.detail_rect(x - inside, y, inside * 2.0, 1.0, shade);
-        // A narrow blue reflection along the right edge gives the sphere depth.
-        if inside > radius * 0.48 {
-            canvas.detail_rect(x + inside - 1.0, y, 1.0, 1.0, 0xffc1dae8);
-        }
-    }
-    // Broad, short highlights are gentler than a single flat white patch.
-    canvas.detail_rect(
-        x - radius * 0.58,
-        bottom - radius * 1.38,
-        radius * 0.46,
+        head_size * 0.88 / cell,
         1.0,
-        0xffffffff,
+        red,
     );
-    canvas.detail_rect(
-        x - radius * 0.61,
-        bottom - radius * 1.28,
-        radius * 0.22,
-        1.0,
-        0xfffaffff,
-    );
-}
-
-fn draw_twig(canvas: &mut Canvas<'_>, x: f32, y: f32, direction: f32, scale: f32) {
-    for step in 0..=8 {
-        let t = step as f32 / 8.0;
-        canvas.detail_rect(
-            x + direction * t * 14.0 * scale,
-            y - t * 6.0 * scale,
-            2.0 * scale,
-            2.0 * scale,
-            0xff76533f,
-        );
-    }
-    for step in 0..=4 {
-        let t = step as f32 / 4.0;
-        canvas.detail_rect(
-            x + direction * (8.0 + t * 5.0) * scale,
-            y - (3.0 + t * 5.0) * scale,
-            2.0 * scale,
-            2.0 * scale,
-            0xff8e684b,
-        );
+    block(x + cell, scarf_y + cell, 1.0, 3.0, red);
+    for offset in [0.40, 0.65] {
+        block(x - cell * 0.5, floor - base_size * offset, 1.0, 1.0, ink);
     }
 }
 
@@ -1175,6 +1004,7 @@ mod tests {
             left_released: false,
             ctrl_down: true,
             ctrl_click: true,
+            throw_velocity: None,
         };
         let mut input = input(40.0, false, false);
         input.pointer = Some(pointer);
@@ -1184,11 +1014,7 @@ mod tests {
         assert!(ball.manual);
         assert_eq!((ball.x, ball.y), (220.0, 160.0));
         assert!((ball.vx - 180.0).abs() < 0.01);
-        assert!((ball.vy + 600.0).abs() < 0.01);
-        assert!(cursor_throw_vx(0.0, 0.02).abs() < 0.01);
-        assert_eq!(cursor_throw_vy(0.0, 0.02), -480.0);
-        assert_eq!(cursor_throw_vx(10_000.0, 0.001), 650.0);
-        assert!(ball.vy < -400.0);
+        assert!((ball.vy + 135.0).abs() < 0.01);
         assert_eq!(field.total(), initial_snow);
 
         pointer.ctrl_click = false;
@@ -1198,6 +1024,145 @@ mod tests {
             winter.snowballs.len(),
             1,
             "held Ctrl+click is a single launch"
+        );
+    }
+
+    #[test]
+    fn manual_snowballs_follow_all_cursor_directions_without_an_upward_bias() {
+        for (vx, vy) in [
+            (450.0, 0.0),
+            (-450.0, 0.0),
+            (0.0, -450.0),
+            (0.0, 450.0),
+            (300.0, 400.0),
+            (-300.0, -400.0),
+            (0.0, 0.0),
+        ] {
+            let mut winter = Winter::new(5);
+            let mut field = Field::default();
+            let mut input = input(40.0, false, false);
+            input.pointer = Some(super::super::Pointer {
+                x: 400.0,
+                y: 160.0,
+                down: true,
+                left_pressed: true,
+                ctrl_down: true,
+                ctrl_click: true,
+                throw_velocity: Some((vx, vy)),
+                ..super::super::Pointer::default()
+            });
+            // Velocity is sampled by the host using wall time, not the bounded physics tick.
+            winter.tick(0.5, &mut field, input);
+            let ball = winter.snowballs[0];
+            assert!((ball.vx - vx * 0.9).abs() < 0.01);
+            assert!((ball.vy - vy * 0.9).abs() < 0.01);
+            input.pointer = None;
+            winter.tick(0.02, &mut field, input);
+            let ball = winter.snowballs[0];
+            assert!((ball.x - (400.0 + vx * 0.9 * 0.02)).abs() < 0.01);
+            assert!((ball.y - (160.0 + vy * 0.9 * 0.02)).abs() < 0.01);
+            assert!(ball.vy > vy * 0.9, "gravity follows the initial gesture");
+        }
+    }
+
+    #[test]
+    fn extreme_or_invalid_cursor_motion_cannot_corrupt_a_snowball() {
+        for velocity in [
+            (100_000.0, -100_000.0),
+            (f32::NAN, 0.0),
+            (0.0, f32::INFINITY),
+        ] {
+            let pointer = super::super::Pointer {
+                throw_velocity: Some(velocity),
+                ..Default::default()
+            };
+            let (vx, vy) = cursor_throw_velocity(pointer, 0.0);
+            assert!(vx.is_finite() && vy.is_finite());
+            assert!(vx.hypot(vy) <= 1100.01);
+            if velocity.0.is_finite() && velocity.1.is_finite() {
+                assert!((vx + vy).abs() < 0.01, "speed limiting preserves the angle");
+            }
+        }
+    }
+
+    #[test]
+    fn the_pet_assembles_exactly_two_rolled_balls_and_preserves_their_snow() {
+        let mut winter = Winter::new(17);
+        let mut field = Field::default();
+        field.resize(800.0, 420.0);
+        field.deposit(400.0, 42.0);
+        let total = field.total();
+        let mut saw_two = false;
+        for _ in 0..1000 {
+            winter.tick(0.05, &mut field, input(400.0, true, true));
+            assert!(winter.boulders.len() <= 2);
+            if winter.boulders.len() == 2 {
+                saw_two = true;
+                assert!((winter.boulders[0].mass - 8.0).abs() < 0.001);
+                assert!((winter.boulders[1].mass - 4.5).abs() < 0.001);
+            }
+            assert!((field.total() + winter.carried_snow() - total).abs() < 0.08);
+            if let Some(snowman) = winter.snowmen.first() {
+                assert!(saw_two);
+                assert!((snowman.mass - 12.5).abs() < 0.001);
+                assert!(winter.boulders.is_empty());
+                return;
+            }
+        }
+        panic!("the two balls never became a snowman");
+    }
+
+    #[test]
+    fn the_built_snowman_keeps_the_rolled_balls_pixel_silhouettes_and_colours() {
+        let mut rolled = vec![0; 200 * 160];
+        let mut built = rolled.clone();
+        draw_boulder(
+            &mut Canvas {
+                pixels: &mut rolled,
+                stride: 200,
+            },
+            100.0,
+            150.0,
+            boulder_radius(SNOWMAN_BALL_MASSES[0]),
+        );
+        draw_snowman(
+            &mut Canvas {
+                pixels: &mut built,
+                stride: 200,
+            },
+            100.0,
+            150.0,
+            12.5,
+            0.0,
+        );
+        // The bottom three rows of the body have no scarf/buttons/arms to hide them.
+        for y in 138..150 {
+            for x in 76..124 {
+                assert_eq!(rolled[y * 200 + x], built[y * 200 + x], "{x},{y}");
+            }
+        }
+        // Every row of the untouched ball consists of four-pixel blocks.
+        for y in 106..150 {
+            for x in (78..122).step_by(4) {
+                let color = rolled[y * 200 + x];
+                assert!(rolled[y * 200 + x..y * 200 + x + 4]
+                    .iter()
+                    .all(|&p| p == color));
+            }
+        }
+        let mut peaks = Vec::new();
+        for y in 70..150 {
+            let width = built[y * 200 + 76..y * 200 + 124]
+                .iter()
+                .filter(|&&p| matches!(p, SNOW_OUTLINE | SNOW_WHITE | SNOW_SHADE | 0xffffffff))
+                .count();
+            if width >= 40 {
+                peaks.push(y);
+            }
+        }
+        assert!(
+            !peaks.is_empty(),
+            "the broad base remains visibly packed snow"
         );
     }
 
@@ -1327,7 +1292,7 @@ mod tests {
     }
 
     #[test]
-    fn snowman_has_three_detailed_snow_spheres_and_visibly_melts_before_disappearing() {
+    fn two_ball_pixel_snowman_visibly_melts_before_disappearing() {
         let mut pixels = vec![0; 320 * 220];
         {
             let mut canvas = Canvas {
@@ -1336,9 +1301,9 @@ mod tests {
             };
             draw_snowman(&mut canvas, 160.0, 190.0, 24.0, 0.0);
         }
-        let shaded_snow = pixels.iter().filter(|&&pixel| pixel == 0xffe3f1f7).count();
-        let bright_snow = pixels.iter().filter(|&&pixel| pixel == 0xfff5fbff).count();
-        let coal = pixels.iter().filter(|&&pixel| pixel == 0xff33495f).count();
+        let shaded_snow = pixels.iter().filter(|&&pixel| pixel == SNOW_SHADE).count();
+        let bright_snow = pixels.iter().filter(|&&pixel| pixel == SNOW_WHITE).count();
+        let coal = pixels.iter().filter(|&&pixel| pixel == 0xff293e53).count();
         assert!(shaded_snow > 100);
         assert!(bright_snow > 30);
         assert!(coal >= 2, "the belly has visible coal buttons");
@@ -1359,7 +1324,7 @@ mod tests {
             pixels: &mut pixels,
             stride: 320,
         });
-        let full_size = pixels.iter().filter(|&&pixel| pixel == 0xffe3f1f7).count();
+        let full_size = pixels.iter().filter(|&&pixel| pixel == SNOW_SHADE).count();
 
         winter.tick_snowmen(SNOWMAN_MELT_TIME / 2.0);
         let mut pixels = vec![0; 320 * 220];
@@ -1367,7 +1332,7 @@ mod tests {
             pixels: &mut pixels,
             stride: 320,
         });
-        let melting = pixels.iter().filter(|&&pixel| pixel == 0xffe3f1f7).count();
+        let melting = pixels.iter().filter(|&&pixel| pixel == SNOW_SHADE).count();
         assert!(melting < full_size);
         assert_eq!(winter.snowmen.len(), 1);
 

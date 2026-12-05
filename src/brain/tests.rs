@@ -2919,6 +2919,7 @@ fn he_climbs_a_side_of_the_screen_hangs_there_and_comes_down() {
             Act::Climb
         )));
         assert_eq!(brain.x, BOUNDS.left);
+        assert!(brain.climbing_wall());
         assert_eq!(brain.view().tilt, 1);
         assert_eq!(brain.view().dx, -3);
         let text = sprites::view_text(brain.view());
@@ -2933,6 +2934,7 @@ fn he_climbs_a_side_of_the_screen_hangs_there_and_comes_down() {
             Act::Hang
         )));
         assert!(brain.y < floor - 2.0 * brain.height && brain.y >= BOUNDS.top);
+        assert!(brain.climbing_wall());
         let height = brain.y;
         let mut poses = HashSet::new();
         while acting(&brain, Act::Hang) {
@@ -2949,6 +2951,7 @@ fn he_climbs_a_side_of_the_screen_hangs_there_and_comes_down() {
             brain.wall == 0 && brain.state != State::Fall
         }));
         assert_eq!(brain.y, floor);
+        assert!(!brain.climbing_wall());
         assert_eq!(brain.view().tilt, 0);
     }
     assert_eq!(
@@ -3371,4 +3374,43 @@ fn film() {
             last = text;
         }
     }
+}
+
+#[test]
+fn update_notice_waits_for_existing_speech_and_does_not_replace_the_pets_activity() {
+    let mut brain = make_brain(77);
+    brain.say(Bubble::Hi, 0.1);
+    brain.refresh();
+    assert!(!brain.notify_update());
+    run(&mut brain, 0.3);
+    brain.do_action("read");
+    brain.bubble_left = 0.0;
+    let before = doing(&brain);
+    assert!(brain.notify_update());
+    assert_eq!(doing(&brain), before);
+    assert_eq!(brain.view().bubble, Bubble::Update);
+    brain.say(Bubble::Hi, 1.0);
+    brain.refresh();
+    assert_eq!(brain.view().bubble, Bubble::Update);
+    brain.do_action("wave");
+    assert!(acting(&brain, Act::Wave));
+    assert_eq!(brain.view().bubble, Bubble::Update);
+    run(&mut brain, 8.2);
+    assert_ne!(brain.view().bubble, Bubble::Update);
+}
+
+#[test]
+fn update_notice_waits_while_held_petted_or_asleep() {
+    let mut brain = make_brain(78);
+    brain.grab();
+    assert!(!brain.notify_update());
+    brain.release();
+    assert!(!brain.notify_update());
+    run(&mut brain, 3.0);
+    brain.start_pat();
+    assert!(!brain.notify_update());
+    brain.cancel_pat();
+    brain.begin(Act::Nap);
+    brain.bubble_left = 0.0;
+    assert!(!brain.notify_update());
 }

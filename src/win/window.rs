@@ -21,7 +21,7 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-    VK_CONTROL, VK_LBUTTON,
+    VK_CONTROL, VK_LBUTTON, VK_LCONTROL,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, GetWindowLongW,
@@ -37,6 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use super::settings;
 use super::system::{self, System};
 use super::tray::{self, Command, MenuState, Tray, TRAY_MESSAGE};
+use super::update::UpdateChecker;
 use super::weather::WeatherOverlay;
 use crate::brain::{Bounds, Brain, Ledge};
 use crate::christmas::{
@@ -403,7 +404,10 @@ struct App {
     prop_canvas: PropCanvas,
     decoration_throw: Option<ThrowGesture>,
     weather: WeatherOverlay,
+    updates: UpdateChecker,
+    next_update_notice: f64,
     seasonal_cursor: Option<(f32, f32)>,
+    seasonal_throw: Option<ThrowGesture>,
     seasonal_left_down: bool,
     santa: SantaFlight,
     santa_frame: FlightFrame,
@@ -442,6 +446,47 @@ fn bounds(area: Rect) -> Bounds {
         right: area.right as f32,
         top: area.top as f32,
         floor: area.bottom as f32,
+    }
+}
+
+/// Find an edge crossing that should follow the pet onto an adjacent display.
+/// A wall-climbing pose deliberately stays on its current vertical boundary:
+/// horizontal monitor adjacency is not a reason to move the pet to another screen.
+fn monitor_crossing_point(
+    monitor: Rect,
+    area: Rect,
+    current: (f32, f32),
+    previous: (f32, f32),
+    width: f32,
+    height: f32,
+    climbing_wall: bool,
+) -> Option<POINT> {
+    let (x, y) = current;
+    let (old_x, old_y) = previous;
+    let centre_x = (x + width * 0.5).round() as i32;
+    let centre_y = (y + height * 0.5).round() as i32;
+    if !climbing_wall && x < old_x && x <= area.left as f32 {
+        Some(POINT {
+            x: monitor.left.saturating_sub(1),
+            y: centre_y,
+        })
+    } else if !climbing_wall && x > old_x && x + width >= area.right as f32 {
+        Some(POINT {
+            x: monitor.right.saturating_add(1),
+            y: centre_y,
+        })
+    } else if y < old_y && y <= area.top as f32 {
+        Some(POINT {
+            x: centre_x,
+            y: monitor.top.saturating_sub(1),
+        })
+    } else if y > old_y && y + height >= area.bottom as f32 {
+        Some(POINT {
+            x: centre_x,
+            y: monitor.bottom.saturating_add(1),
+        })
+    } else {
+        None
     }
 }
 
@@ -675,7 +720,10 @@ impl App {
             },
             decoration_throw: None,
             weather,
+            updates: UpdateChecker::new(),
+            next_update_notice: 0.0,
             seasonal_cursor: None,
+            seasonal_throw: None,
             seasonal_left_down: false,
             santa: SantaFlight::new(seed()),
             santa_frame: FlightFrame::default(),
@@ -983,31 +1031,15 @@ impl App {
             WIDTH as f32 * self.scale as f32,
             HEIGHT as f32 * self.scale as f32,
         );
-        let centre_x = (x + width * 0.5).round() as i32;
-        let centre_y = (y + height * 0.5).round() as i32;
-        let point = if x < old_x && x <= self.area.left as f32 {
-            Some(POINT {
-                x: self.monitor.left.saturating_sub(1),
-                y: centre_y,
-            })
-        } else if x > old_x && x + width >= self.area.right as f32 {
-            Some(POINT {
-                x: self.monitor.right.saturating_add(1),
-                y: centre_y,
-            })
-        } else if y < old_y && y <= self.area.top as f32 {
-            Some(POINT {
-                x: centre_x,
-                y: self.monitor.top.saturating_sub(1),
-            })
-        } else if y > old_y && y + height >= self.area.bottom as f32 {
-            Some(POINT {
-                x: centre_x,
-                y: self.monitor.bottom.saturating_add(1),
-            })
-        } else {
-            None
-        };
+        let point = monitor_crossing_point(
+            self.monitor,
+            self.area,
+            (x, y),
+            (old_x, old_y),
+            width,
+            height,
+            self.brain.climbing_wall(),
+        );
         if let Some(point) = point {
             if let Some(monitor) = system::monitor_at(point) {
                 self.update_monitor(monitor);
@@ -1084,6 +1116,17 @@ impl App {
         self.update_christmas_gravity(elapsed);
 
         self.update_seasonal_effects(scene_dt);
+        if self.updates.poll() {
+            self.next_update_notice = 0.0;
+        }
+        if !self.hidden
+            && !self.menu_open
+            && self.updates.newer().is_some()
+            && now >= self.next_update_notice
+            && self.brain.notify_update()
+        {
+            self.next_update_notice = now + 3600.0;
+        }
         self.show();
         self.retime();
     }
@@ -1094,25 +1137,41 @@ impl App {
         let left_released = !down && self.seasonal_left_down;
         self.seasonal_left_down = down;
         let ctrl_down = unsafe { GetAsyncKeyState(i32::from(VK_CONTROL.0)) < 0 };
-        let pointer = system::cursor().map(|point| {
+        let left_ctrl_down = unsafe { GetAsyncKeyState(i32::from(VK_LCONTROL.0)) < 0 };
+        let now = self.clock.elapsed().as_secs_f64();
+        let cursor = system::cursor();
+        let pointer = cursor.map(|point| {
             let (x, y) = (point.x as f32, point.y as f32);
             let (dx, dy) = self
                 .seasonal_cursor
                 .map_or((0.0, 0.0), |(old_x, old_y)| (x - old_x, y - old_y));
             self.seasonal_cursor = Some((x, y));
-            let over_pet = self.pet.hits_pixel(point);
+            let gesture = self
+                .seasonal_throw
+                .get_or_insert_with(|| ThrowGesture::new((x, y), now));
+            gesture.sample((x, y), now);
+            let throw_velocity = Some(gesture.velocity(now));
+            let blocked = self.pet.hits_pixel(point)
+                || self.press.is_some()
+                || self.decoration_throw.is_some()
+                || self.menu_open;
             crate::seasonal::Pointer {
                 x,
                 y,
                 dx,
                 dy,
                 down,
-                left_pressed: left_pressed && !over_pet,
+                left_pressed: left_pressed && !blocked,
                 left_released,
                 ctrl_down,
-                ctrl_click: left_pressed && ctrl_down && !over_pet,
+                throw_velocity,
+                ctrl_click: left_pressed && left_ctrl_down && !blocked && system::desktop_at(point),
             }
         });
+        if cursor.is_none() {
+            self.seasonal_cursor = None;
+            self.seasonal_throw = None;
+        }
         let pet = if self.hidden || self.menu_open {
             None
         } else {
@@ -1624,6 +1683,7 @@ impl App {
         let app = self.menu_app.to_lowercase();
         let menu = tray::build(&MenuState {
             status: &self.watcher.status(),
+            update_version: self.updates.newer().map(|release| release.version.as_str()),
             app: &self.menu_app,
             always: self.watcher.always().contains(&app),
             hat: self.brain.hat(),
@@ -1774,6 +1834,7 @@ impl App {
             }
             Command::Autostart => system::set_autostart(!system::autostart()),
             Command::Report => system::open_report(&self.watcher.report()),
+            Command::Update => system::open_releases(),
             Command::Quit => unsafe { PostQuitMessage(0) },
         }
         self.retime();
@@ -2005,6 +2066,101 @@ mod anchor_tests {
         assert!(host.update(Some(moved), 10.1));
         assert!(host.update(Some(moved), 10.4));
         assert!(!host.update(Some(moved), 10.46));
+    }
+}
+
+#[cfg(test)]
+mod monitor_climb_transition_tests {
+    use super::*;
+
+    const LEFT_DISPLAY: Rect = Rect {
+        left: -1920,
+        top: 0,
+        right: 0,
+        bottom: 1080,
+    };
+    const RIGHT_DISPLAY: Rect = Rect {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1080,
+    };
+
+    #[test]
+    fn wall_climbing_at_a_shared_vertical_edge_does_not_switch_displays() {
+        // The one-pixel probe would find the neighbouring monitor here. On a
+        // wall, that probe represents a shared climbing surface, not a crossing.
+        assert_eq!(
+            monitor_crossing_point(
+                RIGHT_DISPLAY,
+                RIGHT_DISPLAY,
+                (0.0, 360.0),
+                (4.0, 360.0),
+                96.0,
+                120.0,
+                true,
+            ),
+            None,
+            "climbing down the shared left boundary stays on the right display"
+        );
+        assert_eq!(
+            monitor_crossing_point(
+                LEFT_DISPLAY,
+                LEFT_DISPLAY,
+                (-96.0, 360.0),
+                (-100.0, 360.0),
+                96.0,
+                120.0,
+                true,
+            ),
+            None,
+            "climbing the shared right boundary stays on the left display"
+        );
+    }
+
+    #[test]
+    fn ordinary_left_and_right_edge_walks_still_select_the_adjacent_display() {
+        assert_eq!(
+            monitor_crossing_point(
+                RIGHT_DISPLAY,
+                RIGHT_DISPLAY,
+                (0.0, 360.0),
+                (4.0, 360.0),
+                96.0,
+                120.0,
+                false,
+            ),
+            Some(POINT { x: -1, y: 420 }),
+        );
+        assert_eq!(
+            monitor_crossing_point(
+                LEFT_DISPLAY,
+                LEFT_DISPLAY,
+                (-96.0, 360.0),
+                (-100.0, 360.0),
+                96.0,
+                120.0,
+                false,
+            ),
+            Some(POINT { x: 1, y: 420 }),
+        );
+    }
+
+    #[test]
+    fn vertical_monitor_crossing_remains_available_during_wall_climbing() {
+        assert_eq!(
+            monitor_crossing_point(
+                RIGHT_DISPLAY,
+                RIGHT_DISPLAY,
+                (0.0, 0.0),
+                (0.0, 3.0),
+                96.0,
+                120.0,
+                true,
+            ),
+            Some(POINT { x: 48, y: -1 }),
+            "a monitor directly above can still be reached while climbing"
+        );
     }
 }
 

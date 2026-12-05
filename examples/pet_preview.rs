@@ -43,6 +43,14 @@ fn main() -> io::Result<()> {
             ..View::default()
         },
     )?;
+    save(
+        output,
+        "update.ppm",
+        &View {
+            bubble: sprites::Bubble::Update,
+            ..View::default()
+        },
+    )?;
     let bounds = Bounds {
         left: 0.0,
         right: 1000.0,

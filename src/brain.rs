@@ -542,6 +542,11 @@ impl Brain {
         self.refresh();
     }
 
+    /// True while the pet is attached to a side wall (climbing, hanging, or sliding).
+    pub fn climbing_wall(&self) -> bool {
+        self.wall != 0
+    }
+
     /// Screen pixels of the top-left corner of the pet's box.
     pub fn position(&self) -> (f32, f32) {
         // Sitting on an edge he is lower than standing on it, legs hanging.
@@ -1011,8 +1016,10 @@ impl Brain {
         if !act.on_wall() {
             self.wall = 0;
         }
-        // What he was saying belonged to what he was doing.
-        self.bubble_left = 0.0;
+        // Activity speech ends here; a release notice belongs to the app.
+        if self.bubble != Bubble::Update {
+            self.bubble_left = 0.0;
+        }
         self.on_start(act);
     }
 
@@ -1209,7 +1216,25 @@ impl Brain {
         self.particle_count = kept;
     }
 
+    /// Announce a newer release when the pet can show an unobstructed bubble.
+    pub fn notify_update(&mut self) -> bool {
+        if self.bubble_left > 0.0
+            || self.pat.active()
+            || matches!(self.state, State::Held | State::Fall)
+            || self.wall != 0
+            || self.act == Some(Act::Nap)
+        {
+            return false;
+        }
+        self.say(Bubble::Update, 8.0);
+        self.refresh();
+        true
+    }
+
     fn say(&mut self, bubble: Bubble, seconds: f32) {
+        if self.bubble == Bubble::Update && self.bubble_left > 0.0 {
+            return;
+        }
         self.bubble = bubble;
         self.bubble_left = seconds;
     }

@@ -27,14 +27,14 @@ use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId, GetSy
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::Shell::{
-    SHQueryUserNotificationState, QUERY_USER_NOTIFICATION_STATE, QUNS_BUSY, QUNS_PRESENTATION_MODE,
-    QUNS_RUNNING_D3D_FULL_SCREEN,
+    SHQueryUserNotificationState, ShellExecuteW, QUERY_USER_NOTIFICATION_STATE, QUNS_BUSY,
+    QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetAncestor, GetClassNameW, GetCursorPos, GetDesktopWindow, GetForegroundWindow,
     GetShellWindow, GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, SystemParametersInfoW,
-    GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA,
+    WindowFromPoint, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 
@@ -54,6 +54,23 @@ pub fn already_running() -> bool {
             Ok(_) => GetLastError() == ERROR_ALREADY_EXISTS,
             Err(_) => false,
         }
+    }
+}
+
+pub fn open_releases() {
+    let url: Vec<u16> = crate::update::RELEASE_URL
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    unsafe {
+        let _ = ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(url.as_ptr()),
+            None,
+            None,
+            windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+        );
     }
 }
 
@@ -248,6 +265,42 @@ fn desktop_or_wallpaper_window(window: HWND) -> bool {
     }
 }
 
+/// A desktop background or its icons, excluding taskbars and application windows.
+pub fn desktop_at(point: POINT) -> bool {
+    desktop_input_window(unsafe { WindowFromPoint(point) })
+}
+
+fn desktop_input_window(window: HWND) -> bool {
+    if window.is_invalid() {
+        return false;
+    }
+    unsafe {
+        let desktop = GetDesktopWindow();
+        let shell = GetShellWindow();
+        for candidate in [
+            window,
+            GetAncestor(window, GA_ROOT),
+            GetAncestor(window, GA_ROOTOWNER),
+        ] {
+            if candidate.is_invalid() {
+                continue;
+            }
+            if candidate == desktop || candidate == shell {
+                return true;
+            }
+            let mut class = [0u16; 256];
+            let count = GetClassNameW(candidate, &mut class).max(0) as usize;
+            if matches!(
+                String::from_utf16_lossy(&class[..count]).as_str(),
+                "Progman" | "WorkerW" | "SHELLDLL_DefView"
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn covers_monitor(window: RECT, monitor: Rect) -> bool {
     window.left <= monitor.left
         && window.top <= monitor.top
@@ -354,6 +407,25 @@ mod fullscreen_tests {
         for desktop in [unsafe { GetDesktopWindow() }, unsafe { GetShellWindow() }] {
             assert!(!notification_hides_pet(QUNS_BUSY, desktop, PRIMARY));
         }
+    }
+
+    #[test]
+    fn snowball_clicks_accept_desktop_icons_but_reject_taskbars_and_apps() {
+        for class in [w!("Progman"), w!("WorkerW"), w!("SHELLDLL_DefView")] {
+            let desktop = TestWindow::new(class, None);
+            let icons = TestWindow::new(w!("clawdpet-test-icons"), Some(desktop.0));
+            assert!(desktop_input_window(desktop.0));
+            assert!(desktop_input_window(icons.0));
+        }
+        for class in [
+            w!("Shell_TrayWnd"),
+            w!("Shell_SecondaryTrayWnd"),
+            w!("clawdpet-test-app"),
+        ] {
+            let app = TestWindow::new(class, None);
+            assert!(!desktop_input_window(app.0));
+        }
+        assert!(!desktop_input_window(HWND::default()));
     }
 
     #[test]

@@ -157,6 +157,7 @@ const ID_AUTOSTART: u32 = 4;
 const ID_REPORT: u32 = 5;
 const ID_QUIT: u32 = 6;
 const ID_CHRISTMAS: u32 = 7;
+const ID_UPDATE: u32 = 8;
 const ID_MODE: u32 = 10;
 const ID_SIZE: u32 = 20;
 const ID_SEASON: u32 = 50;
@@ -207,6 +208,7 @@ pub enum Command {
     Size(Size),
     Autostart,
     Report,
+    Update,
     Quit,
 }
 
@@ -248,6 +250,7 @@ impl Command {
             ID_PARTY => Command::Party,
             ID_AUTOSTART => Command::Autostart,
             ID_REPORT => Command::Report,
+            ID_UPDATE => Command::Update,
             ID_QUIT => Command::Quit,
             ID_MODE..ID_SIZE => Command::Mode(DANCE_TO.get(nth(ID_MODE))?.1),
             ID_SIZE..ID_DO => Command::Size(*Size::ALL.get(nth(ID_SIZE))?),
@@ -260,6 +263,7 @@ impl Command {
 pub struct MenuState<'a> {
     /// What the music watcher thinks is playing, and why.
     pub status: &'a str,
+    pub update_version: Option<&'a str>,
     /// The app playing now, for "Always dance to"; empty when nothing plays.
     pub app: &'a str,
     pub always: bool,
@@ -313,6 +317,14 @@ pub fn build(state: &MenuState) -> Option<HMENU> {
         let menu = CreatePopupMenu().ok()?;
         if !state.status.is_empty() {
             add(menu, MF_GRAYED, 0, &menu_text(state.status, 90));
+        }
+        if let Some(version) = state.update_version {
+            add(
+                menu,
+                MF_STRING,
+                ID_UPDATE as usize,
+                &format!("Update {version} — открыть GitHub"),
+            );
         }
         // For a player the pet doesn't know: the user can say it plays music.
         if !state.app.is_empty() && state.mode == Mode::Music {
@@ -577,6 +589,7 @@ mod tests {
             for hat in [false, true] {
                 let menu = build(&MenuState {
                     status: "",
+                    update_version: Some("0.2.4"),
                     app: "",
                     always: false,
                     hat,
@@ -591,6 +604,12 @@ mod tests {
                     autostart: false,
                 })
                 .expect("create the pet's context menu");
+                unsafe {
+                    let mut text = [0u16; 128];
+                    let len = GetMenuStringW(menu, ID_UPDATE, Some(&mut text), MF_BYCOMMAND);
+                    assert!(String::from_utf16_lossy(&text[..len as usize]).contains("0.2.4"));
+                }
+                assert_eq!(Command::from_id(ID_UPDATE), Some(Command::Update));
                 let (mode_flags, hat_flags, label) = unsafe {
                     let mut text = [0u16; 64];
                     let len = GetMenuStringW(menu, ID_CHRISTMAS, Some(&mut text), MF_BYCOMMAND);

@@ -1268,7 +1268,7 @@ mod tests {
         assert_eq!(owners_at(499), [0]);
         assert_eq!(owners_at(500), [1]);
         assert_eq!(owners_at(999), [1]);
-        assert_eq!(owners_at(1000), []);
+        assert!(owners_at(1000).is_empty());
     }
 
     #[test]

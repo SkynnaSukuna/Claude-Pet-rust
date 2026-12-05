@@ -2,8 +2,9 @@
 //!
 //! Pass only the currently available screen/work-area rectangles to [`SantaFlight::tick`].
 //! Coordinates are desktop pixels; each gift's `screen` indexes that exact input slice.
-//! A scheduled pass visits every usable rectangle in order and follows their geometry
-//! through reordering. Removing or changing any route display cancels the pass.
+//! A scheduled pass travels from the desktop's right edge to its left edge, visiting
+//! usable rectangles by geometry rather than enumeration. Reordering preserves the
+//! pass; adding, removing or changing a usable route display cancels it.
 //!
 //! [`SantaFlight::frame`] is the convenient allocating renderer. Keep a default
 //! [`FlightFrame`] and call [`SantaFlight::frame_into`] to reuse its pixel storage.
@@ -51,7 +52,6 @@ pub struct SantaFlight {
     wait: f64,
     flight: Option<Flight>,
     route: Vec<Rect>,
-    route_index: usize,
 }
 
 impl SantaFlight {
@@ -62,7 +62,6 @@ impl SantaFlight {
             wait: 0.0,
             flight: None,
             route: Vec::new(),
-            route_index: 0,
         }
     }
 
@@ -78,7 +77,6 @@ impl SantaFlight {
             self.enabled = false;
             self.flight = None;
             self.route.clear();
-            self.route_index = 0;
             self.wait = 0.0;
             return Vec::new();
         }
@@ -87,12 +85,17 @@ impl SantaFlight {
             self.wait = self.delay(FIRST_FLIGHT_DELAY);
         }
 
-        // The full route is a snapshot: if any display becomes unavailable,
-        // cancel the scheduled pass instead of silently skipping a monitor.
-        if self.flight.is_some() && !self.route.iter().all(|area| screens.contains(area)) {
+        // A route is a geometry snapshot, not an enumeration snapshot. Invalid
+        // and duplicate rectangles do not add destinations; any actual change
+        // to the usable set cancels it, including a newly available display.
+        if self.flight.is_some()
+            && (!self.route.iter().all(|area| screens.contains(area))
+                || screens
+                    .iter()
+                    .any(|&area| usable(area) && !self.route.contains(&area)))
+        {
             self.flight = None;
             self.route.clear();
-            self.route_index = 0;
             self.wait = self.delay(REPEAT_FLIGHT_DELAY);
             return Vec::new();
         }
@@ -108,64 +111,40 @@ impl SantaFlight {
             if self.wait > 0.0 {
                 return Vec::new();
             }
-            self.route.clear();
-            for &area in screens {
-                if usable(area) && !self.route.contains(&area) {
-                    self.route.push(area);
-                }
-            }
+            self.route = route(screens);
             if self.route.is_empty() {
                 return Vec::new();
             }
-            self.route_index = 0;
-            self.flight = Some(Flight::new(self.route[0], &mut self.rng));
+            self.flight = Some(Flight::new(&self.route, &mut self.rng));
             elapsed = (elapsed - waiting).max(0.0);
         }
 
-        let mut remaining = elapsed;
+        let flight = self.flight.as_mut().unwrap();
+        flight.age = (flight.age + elapsed).min(flight.duration);
         let mut gifts = Vec::new();
-        loop {
-            let flight = self.flight.as_mut().unwrap();
-            let step = remaining.min((flight.duration - flight.age).max(0.0));
-            flight.age = (flight.age + step).min(flight.duration);
-            remaining = (remaining - step).max(0.0);
+        while let Some(release) = flight.releases.get(flight.released) {
+            if release.at > flight.age {
+                break;
+            }
             let screen = screens
                 .iter()
-                .position(|&area| area == flight.area)
+                .position(|&area| area == self.route[release.screen])
                 .expect("every route monitor was validated above");
-            while flight.released < flight.count {
-                let release_at = flight.releases[flight.released];
-                if release_at > flight.age {
-                    break;
-                }
-                let (x, y) = flight.position(release_at);
-                gifts.push(GiftDrop {
-                    screen,
-                    x: (x + flight.bag_x()) as f32,
-                    y: (y + BAG_Y * flight.scale as f64) as f32,
-                    vx: (flight.velocity_x() * 0.25) as f32,
-                    vy: (30.0 * flight.scale as f64 + flight.velocity_y(release_at) * 0.25).max(8.0)
-                        as f32,
-                });
-                flight.released += 1;
-            }
-            let finished = flight.age >= flight.duration;
-            if !finished {
-                break;
-            }
-            let next = self.route_index + 1;
-            if next >= self.route.len() {
-                self.flight = None;
-                self.route.clear();
-                self.route_index = 0;
-                self.wait = self.delay(REPEAT_FLIGHT_DELAY);
-                break;
-            }
-            self.route_index = next;
-            self.flight = Some(Flight::new(self.route[next], &mut self.rng));
-            if remaining <= 0.0 {
-                break;
-            }
+            let (x, y) = flight.position(release.at);
+            gifts.push(GiftDrop {
+                screen,
+                x: (x + flight.bag_x()) as f32,
+                y: (y + BAG_Y * flight.scale as f64) as f32,
+                vx: (flight.velocity_x(release.at) * 0.25) as f32,
+                vy: (30.0 * flight.scale as f64 + flight.velocity_y(release.at) * 0.25).max(8.0)
+                    as f32,
+            });
+            flight.released += 1;
+        }
+        if flight.age >= flight.duration {
+            self.flight = None;
+            self.route.clear();
+            self.wait = self.delay(REPEAT_FLIGHT_DELAY);
         }
         gifts
     }
@@ -202,10 +181,10 @@ impl SantaFlight {
             pixels: &mut frame.pixels,
             stride: frame.width,
             scale: flight.scale,
-            mirror: !flight.rightward,
+            mirror: true,
         };
         let phase = (flight.age * 7.0) as usize % 4;
-        draw_sleigh(&mut art, phase, flight.count - flight.released);
+        draw_sleigh(&mut art, phase, flight.releases.len() - flight.released);
         true
     }
 
@@ -214,92 +193,197 @@ impl SantaFlight {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PathPoint {
+    at: f64,
+    x: f64,
+    y: f64,
+}
+
+struct Release {
+    at: f64,
+    screen: usize,
+}
+
 struct Flight {
-    area: Rect,
     scale: usize,
-    rightward: bool,
-    start_x: f64,
-    end_x: f64,
-    base_y: f64,
+    path: Vec<PathPoint>,
     amplitude: f64,
     wave_phase: f64,
     wave_period: f64,
     age: f64,
     duration: f64,
-    count: usize,
     released: usize,
-    /// Release times in travel order, calculated from separated world positions.
-    releases: [f64; 3],
+    /// One ordered timeline for the entire route, including monitor transitions.
+    releases: Vec<Release>,
 }
 
 impl Flight {
-    fn new(area: Rect, rng: &mut Rng) -> Self {
-        let width = f64::from(area.right) - f64::from(area.left);
-        let height = f64::from(area.bottom) - f64::from(area.top);
-        // 320 x 128 at 1080p; integer pixels stay crisp at every screen size.
-        let scale = ((height / 480.0) as usize)
-            .clamp(1, 3)
-            .min((width / (WIDTH as f64 + 32.0)) as usize)
-            .max(1);
-        let rightward = rng.below(2) == 0;
+    fn new(route: &[Rect], rng: &mut Rng) -> Self {
+        // Use the smallest suitable integer scale for the whole pass. Crossing a
+        // seam never changes the window size, the art or the sack's offset.
+        let scale = route.iter().map(|&area| screen_scale(area)).min().unwrap();
+        let width = route
+            .iter()
+            .map(|area| f64::from(area.right) - f64::from(area.left))
+            .sum::<f64>()
+            / route.len() as f64;
         let margin = 8.0 * scale as f64;
-        let before = f64::from(area.left) - WIDTH as f64 * scale as f64 - margin;
-        let after = f64::from(area.right) + margin;
-        let count = 1 + rng.below(3);
+        let speed = (width + WIDTH as f64 * scale as f64 + 2.0 * margin) / rng.range(11.0, 15.0);
+        let altitude = rng.range(0.15, 0.27);
+        let base_y = |area: Rect| {
+            f64::from(area.top)
+                + (f64::from(area.bottom) - f64::from(area.top) - HEIGHT as f64 * scale as f64)
+                    * altitude
+        };
+        let spare_height = route
+            .iter()
+            .map(|area| f64::from(area.bottom) - f64::from(area.top) - HEIGHT as f64 * scale as f64)
+            .fold(f64::INFINITY, f64::min);
         let mut flight = Self {
-            area,
             scale,
-            rightward,
-            start_x: if rightward { before } else { after },
-            end_x: if rightward { after } else { before },
-            base_y: f64::from(area.top)
-                + (height - HEIGHT as f64 * scale as f64) * rng.range(0.15, 0.27),
-            amplitude: (10.0 * scale as f64).min((height - HEIGHT as f64 * scale as f64) * 0.1),
+            path: vec![PathPoint {
+                at: 0.0,
+                x: f64::from(route[0].right) + margin,
+                y: base_y(route[0]),
+            }],
+            amplitude: (10.0 * scale as f64).min(spare_height * 0.1),
             wave_phase: rng.range(0.0, TAU),
             wave_period: rng.range(3.4, 4.6),
             age: 0.0,
-            duration: rng.range(11.0, 15.0),
-            count,
+            duration: 0.0,
             released: 0,
-            releases: [f64::INFINITY; 3],
+            releases: Vec::with_capacity(route.len() * 3),
         };
-        for i in 0..count {
-            // Separate strata guarantee distinct drops, including on narrow
-            // screens. Mirroring the strata preserves temporal travel order.
-            let fraction = 0.16 + 0.68 * (i as f64 + rng.range(0.35, 0.65)) / count as f64;
-            let fraction = if rightward { fraction } else { 1.0 - fraction };
-            let x = f64::from(area.left) + width * fraction;
-            flight.releases[i] = (x - flight.bag_x() - flight.start_x)
-                / (flight.end_x - flight.start_x)
-                * flight.duration;
+        let inset = route
+            .iter()
+            .map(|area| f64::from(area.right) - f64::from(area.left))
+            .fold(f64::INFINITY, f64::min)
+            * 0.16;
+        let bag_x = flight.bag_x();
+        let mut first = 0;
+        while first < route.len() {
+            let mut end = first + 1;
+            while end < route.len() && route[end].right == route[first].right {
+                end += 1;
+            }
+            // Overlapping horizontal ranges need disjoint delivery bands: the
+            // next screen must never send Santa back to the right. Displays
+            // sharing a right edge split their common band, top to bottom.
+            let right = f64::from(route[first].right) - inset;
+            let left = route[first..end]
+                .iter()
+                .map(|area| f64::from(area.left) + inset)
+                .fold(f64::NEG_INFINITY, f64::max)
+                .max(if end < route.len() {
+                    f64::from(route[end].right) - inset
+                } else {
+                    f64::NEG_INFINITY
+                });
+            let band = (right - left) / (end - first) as f64;
+            for (offset, &area) in route[first..end].iter().enumerate() {
+                let high = right - band * offset as f64;
+                let low = right - band * (offset + 1) as f64;
+                let y = base_y(area);
+                flight.extend(high - bag_x, y, speed);
+                let began = flight.duration;
+                flight.extend(low - bag_x, y, speed);
+                let travel = flight.duration - began;
+                let count = 1 + rng.below(3);
+                for i in 0..count {
+                    let fraction = (i as f64 + rng.range(0.35, 0.65)) / count as f64;
+                    flight.releases.push(Release {
+                        at: began + travel * fraction,
+                        screen: first + offset,
+                    });
+                }
+            }
+            first = end;
         }
+        let left = route.iter().map(|area| area.left).min().unwrap();
+        flight.extend(
+            f64::from(left) - WIDTH as f64 * scale as f64 - margin,
+            flight.path.last().unwrap().y,
+            speed,
+        );
         flight
     }
 
+    fn extend(&mut self, x: f64, y: f64, speed: f64) {
+        let previous = self.path.last().unwrap();
+        let distance = (x - previous.x).hypot(y - previous.y);
+        if distance > 0.0 {
+            self.duration += distance / speed;
+            self.path.push(PathPoint {
+                at: self.duration,
+                x,
+                y,
+            });
+        }
+    }
+
     fn bag_x(&self) -> f64 {
-        let x = if self.rightward {
-            BAG_X
-        } else {
-            WIDTH as f64 - BAG_X
-        };
-        x * self.scale as f64
+        (WIDTH as f64 - BAG_X) * self.scale as f64
+    }
+
+    fn leg(&self, age: f64) -> (PathPoint, PathPoint, f64) {
+        let index = self.path[1..]
+            .partition_point(|point| point.at < age)
+            .min(self.path.len() - 2);
+        let (start, end) = (self.path[index], self.path[index + 1]);
+        let fraction = ((age - start.at) / (end.at - start.at)).clamp(0.0, 1.0);
+        (start, end, fraction)
     }
 
     fn position(&self, age: f64) -> (f64, f64) {
+        let (start, end, fraction) = self.leg(age);
+        let smooth = fraction * fraction * (3.0 - 2.0 * fraction);
         (
-            self.start_x + (self.end_x - self.start_x) * (age / self.duration),
-            self.base_y + self.amplitude * (self.wave_phase + age * TAU / self.wave_period).sin(),
+            start.x + (end.x - start.x) * fraction,
+            start.y
+                + (end.y - start.y) * smooth
+                + self.amplitude * (self.wave_phase + age * TAU / self.wave_period).sin(),
         )
     }
 
-    fn velocity_x(&self) -> f64 {
-        (self.end_x - self.start_x) / self.duration
+    fn velocity_x(&self, age: f64) -> f64 {
+        let (start, end, _) = self.leg(age);
+        (end.x - start.x) / (end.at - start.at)
     }
 
     fn velocity_y(&self, age: f64) -> f64 {
-        self.amplitude * TAU / self.wave_period
-            * (self.wave_phase + age * TAU / self.wave_period).cos()
+        let (start, end, fraction) = self.leg(age);
+        (end.y - start.y) * 6.0 * fraction * (1.0 - fraction) / (end.at - start.at)
+            + self.amplitude * TAU / self.wave_period
+                * (self.wave_phase + age * TAU / self.wave_period).cos()
     }
+}
+
+fn screen_scale(area: Rect) -> usize {
+    let width = f64::from(area.right) - f64::from(area.left);
+    let height = f64::from(area.bottom) - f64::from(area.top);
+    // 320 x 128 at 1080p; integer pixels stay crisp at every screen size.
+    ((height / 480.0) as usize)
+        .clamp(1, 3)
+        .min((width / (WIDTH as f64 + 32.0)) as usize)
+        .max(1)
+}
+
+fn route(screens: &[Rect]) -> Vec<Rect> {
+    let mut route: Vec<_> = screens
+        .iter()
+        .copied()
+        .filter(|&area| usable(area))
+        .collect();
+    route.sort_unstable_by(|a, b| {
+        b.right
+            .cmp(&a.right)
+            .then_with(|| a.top.cmp(&b.top))
+            .then_with(|| b.left.cmp(&a.left))
+            .then_with(|| a.bottom.cmp(&b.bottom))
+    });
+    route.dedup();
+    route
 }
 
 fn usable(area: Rect) -> bool {
@@ -500,7 +584,7 @@ fn draw_sleigh(art: &mut Art<'_>, phase: usize, presents: usize) {
     for y in [30, 33, 36] {
         art.pixel(28, y, GOLD_DARK);
     }
-    // Cargo decreases at the very same release that produces GiftDrop.
+    // Show up to three of the remaining gifts; the cargo never refills at a seam.
     for (i, &(x, y, color)) in [
         (8, 25, 0xFF46_9986),
         (21, 23, 0xFF5E_91BE),
@@ -705,7 +789,6 @@ mod tests {
         start(&mut santa, &screens);
         let gifts = santa.tick(1000.0, &screens, true);
         assert!(!santa.is_flying());
-        assert_eq!(santa.route_index, 0);
         assert!(santa.route.is_empty());
         for screen in 0..screens.len() {
             assert!(
@@ -716,6 +799,233 @@ mod tests {
         assert!(gifts
             .iter()
             .all(|gift| gift.vx.is_finite() && gift.vy.is_finite()));
+    }
+
+    fn route_screens() -> [Rect; 3] {
+        [
+            Rect {
+                left: 1600,
+                top: -240,
+                right: 3520,
+                bottom: 840,
+            },
+            Rect {
+                left: 0,
+                top: 120,
+                right: 1600,
+                bottom: 1020,
+            },
+            screen(),
+        ]
+    }
+
+    #[test]
+    fn geometry_orders_the_pass_and_keeps_original_input_gift_indices() {
+        let ordered = route_screens();
+        let invalid = Rect {
+            right: ordered[0].left,
+            ..ordered[0]
+        };
+        let shuffled = [ordered[1], invalid, ordered[2], ordered[0], ordered[1]];
+        let mut a = SantaFlight::new(85);
+        let mut b = SantaFlight::new(85);
+        start(&mut a, &ordered);
+        start(&mut b, &shuffled);
+        assert_eq!(a.route, ordered);
+        assert_eq!(b.route, ordered);
+        assert_eq!(a.frame(), b.frame());
+        let expected = a.tick(1000.0, &ordered, true);
+        let actual = b.tick(1000.0, &shuffled, true);
+        assert_eq!(expected.len(), actual.len());
+        for (left, right) in expected.iter().zip(&actual) {
+            assert_eq!(ordered[left.screen], shuffled[right.screen]);
+            assert_eq!(
+                (left.x, left.y, left.vx, left.vy),
+                (right.x, right.y, right.vx, right.vy)
+            );
+        }
+        for index in [0, 2, 3] {
+            let count = actual.iter().filter(|gift| gift.screen == index).count();
+            assert!((1..=3).contains(&count));
+        }
+        assert!(actual
+            .iter()
+            .all(|gift| gift.screen != 1 && gift.screen != 4));
+        assert!(actual.windows(2).all(|pair| pair[0].x > pair[1].x));
+        assert!(actual.windows(2).all(|pair| ordered
+            .iter()
+            .position(|area| *area == shuffled[pair[0].screen])
+            <= ordered
+                .iter()
+                .position(|area| *area == shuffled[pair[1].screen])));
+    }
+
+    #[test]
+    fn one_leftward_pass_crosses_seams_and_gaps_without_resetting_position_or_art() {
+        for gap in [0, 700] {
+            let mut screens = route_screens();
+            screens[0].left += gap;
+            screens[0].right += gap;
+            let mut santa = SantaFlight::new(49);
+            start(&mut santa, &screens);
+            let initial = santa.frame().unwrap();
+            assert!(initial.x >= screens[0].right);
+            assert_eq!(
+                santa.flight.as_ref().unwrap().scale,
+                1,
+                "the smallest display sets one route-wide scale"
+            );
+            let points = santa.flight.as_ref().unwrap().path.clone();
+            for point in &points[1..points.len() - 1] {
+                let flight = santa.flight.as_ref().unwrap();
+                let before = flight.position(point.at - 1e-6);
+                let at = flight.position(point.at);
+                let after = flight.position(point.at + 1e-6);
+                assert!(before.0 >= at.0 && at.0 >= after.0);
+                assert!((after.0 - before.0).abs() < 0.01);
+                assert!((after.1 - before.1).abs() < 0.01);
+                santa.flight.as_mut().unwrap().age = point.at;
+                let frame = santa.frame().unwrap();
+                assert_eq!((frame.width, frame.height), (initial.width, initial.height));
+                let current = santa.flight.as_ref().unwrap();
+                let mut expected = vec![0; frame.pixels.len()];
+                draw_sleigh(
+                    &mut Art {
+                        pixels: &mut expected,
+                        stride: frame.width,
+                        scale: current.scale,
+                        mirror: true,
+                    },
+                    (point.at * 7.0) as usize % 4,
+                    current.releases.len(),
+                );
+                assert_eq!(frame.pixels, expected);
+            }
+            santa.flight.as_mut().unwrap().age = 0.0;
+            let mut previous = santa.flight.as_ref().unwrap().position(0.0);
+            let mut crossed = [false; 2];
+            while santa.is_flying() {
+                santa.tick(0.037, &screens, true);
+                if let Some(flight) = &santa.flight {
+                    let position = flight.position(flight.age);
+                    assert!(position.0 <= previous.0);
+                    assert!(
+                        (position.0 - previous.0).abs() < 30.0,
+                        "seam teleported: {previous:?} -> {position:?}"
+                    );
+                    assert!((position.1 - previous.1).abs() < 30.0);
+                    for (index, edge) in [screens[0].left, screens[1].left].into_iter().enumerate()
+                    {
+                        crossed[index] |=
+                            previous.0 > f64::from(edge) && position.0 <= f64::from(edge);
+                    }
+                    previous = position;
+                }
+            }
+            assert_eq!(crossed, [true; 2]);
+            assert!(previous.0 + initial.width as f64 <= f64::from(screen().left));
+        }
+    }
+
+    #[test]
+    fn stacked_and_overlapping_horizontal_ranges_keep_their_own_delivery_zones() {
+        let screens = [
+            Rect {
+                left: -800,
+                top: -1000,
+                right: 200,
+                bottom: -200,
+            },
+            Rect {
+                left: -1000,
+                top: 0,
+                right: 200,
+                bottom: 900,
+            },
+            Rect {
+                left: -1400,
+                top: 1000,
+                right: -600,
+                bottom: 1700,
+            },
+        ];
+        let mut santa = SantaFlight::new(70);
+        start(&mut santa, &screens);
+        let flight = santa.flight.as_ref().unwrap();
+        assert!(flight.path.windows(2).all(|pair| pair[0].x >= pair[1].x));
+        assert!(flight
+            .path
+            .windows(2)
+            .any(|pair| pair[0].x == pair[1].x && pair[0].y != pair[1].y));
+        for release in &flight.releases {
+            let area = santa.route[release.screen];
+            let (x, y) = flight.position(release.at);
+            assert!(x + flight.bag_x() >= f64::from(area.left));
+            assert!(x + flight.bag_x() < f64::from(area.right));
+            assert!(y >= f64::from(area.top));
+            assert!(y + (HEIGHT * flight.scale) as f64 <= f64::from(area.bottom));
+        }
+        let gifts = santa.tick(f32::MAX, &screens, true);
+        for index in 0..screens.len() {
+            assert!((1..=3).contains(&gifts.iter().filter(|gift| gift.screen == index).count()));
+        }
+        assert!(gifts.windows(2).all(|pair| pair[0].x > pair[1].x));
+        assert!(gifts
+            .iter()
+            .all(|gift| gift.vx < 0.0 && gift.vy.is_finite()));
+    }
+
+    #[test]
+    fn enumeration_changes_preserve_the_pass_and_route_geometry_changes_cancel_it() {
+        let screens = route_screens();
+        let reordered = [screens[2], screens[0], screens[1]];
+        let mut santa = SantaFlight::new(33);
+        start(&mut santa, &screens);
+        santa.tick(2.0, &screens, true);
+        let before = santa.frame().unwrap();
+        let age = santa.flight.as_ref().unwrap().age;
+        santa.tick(0.0, &reordered, true);
+        assert_eq!(santa.frame().unwrap(), before);
+        assert_eq!(santa.flight.as_ref().unwrap().age, age);
+        let gifts = santa.tick(1000.0, &reordered, true);
+        let mut last = 0;
+        for gift in gifts {
+            let route_index = screens
+                .iter()
+                .position(|&area| area == reordered[gift.screen])
+                .unwrap();
+            assert!(route_index >= last);
+            last = route_index;
+        }
+        for changed in [
+            vec![screens[0], screens[1]],
+            vec![
+                screens[0],
+                screens[1],
+                Rect {
+                    top: screens[2].top + 1,
+                    ..screens[2]
+                },
+            ],
+            vec![
+                screens[0],
+                screens[1],
+                screens[2],
+                Rect {
+                    left: -2900,
+                    top: 0,
+                    right: -2000,
+                    bottom: 800,
+                },
+            ],
+        ] {
+            let mut santa = SantaFlight::new(33);
+            start(&mut santa, &screens);
+            assert!(santa.tick(f32::NAN, &changed, true).is_empty());
+            assert!(!santa.is_flying());
+            assert!(santa.route.is_empty());
+            assert!((90.0..210.0).contains(&santa.wait));
+        }
     }
 
     #[test]
@@ -730,20 +1040,11 @@ mod tests {
             santa.tick((santa.wait + 0.001) as f32, &screens, true);
             let flight = santa.flight.as_ref().unwrap();
             let frame = santa.frame().unwrap();
-            if flight.rightward {
-                assert!(frame.x + frame.width as i32 <= screen().left);
-            } else {
-                assert!(frame.x >= screen().right);
-            }
+            assert!(frame.x >= screen().right);
             let remaining = flight.duration - flight.age - 0.001;
             santa.tick(remaining as f32, &screens, true);
-            let flight = santa.flight.as_ref().unwrap();
             let frame = santa.frame().unwrap();
-            if flight.rightward {
-                assert!(frame.x >= screen().right);
-            } else {
-                assert!(frame.x + frame.width as i32 <= screen().left);
-            }
+            assert!(frame.x + frame.width as i32 <= screen().left);
             santa.tick(0.01, &screens, true);
             assert!(!santa.is_flying());
             assert!((90.0..210.0).contains(&santa.wait));
@@ -757,15 +1058,11 @@ mod tests {
     #[test]
     fn every_flight_releases_one_to_three_unique_separated_real_gifts() {
         let mut counts = [false; 3];
-        let mut directions = [false; 2];
         for seed in 0..180 {
             let mut santa = SantaFlight::new(seed);
             start(&mut santa, &[screen()]);
-            let flight = santa.flight.as_ref().unwrap();
-            let count = flight.count;
-            let rightward = flight.rightward;
+            let count = santa.flight.as_ref().unwrap().releases.len();
             counts[count - 1] = true;
-            directions[usize::from(rightward)] = true;
             let mut gifts = Vec::new();
             while santa.is_flying() {
                 gifts.extend(santa.tick(0.071, &[screen()], true));
@@ -778,34 +1075,34 @@ mod tests {
                 assert!(gift.x <= screen().right as f32 - 1920.0 * 0.16);
                 assert!((screen().top as f32..screen().bottom as f32).contains(&gift.y));
                 assert!(gift.vx.is_finite() && gift.vy.is_finite());
-                assert_eq!(gift.vx > 0.0, rightward);
+                assert!(gift.vx < 0.0);
                 assert!((8.0..200.0).contains(&gift.vy));
             }
             for pair in gifts.windows(2) {
                 assert!((pair[1].x - pair[0].x).abs() > 1920.0 * 0.15);
-                assert_eq!(pair[1].x > pair[0].x, rightward);
+                assert!(pair[1].x < pair[0].x);
             }
             assert!(santa.tick(0.0, &[screen()], true).is_empty());
             assert!(santa.tick(1.0, &[screen()], true).is_empty());
         }
         assert_eq!(counts, [true; 3]);
-        assert_eq!(directions, [true; 2]);
     }
 
     #[test]
     fn coarse_ticks_emit_the_same_releases_once_without_a_catchup_storm() {
+        let screens = route_screens();
         for seed in 0..30 {
             let mut fine = SantaFlight::new(seed);
             let mut coarse = SantaFlight::new(seed);
-            start(&mut fine, &[screen()]);
-            start(&mut coarse, &[screen()]);
+            start(&mut fine, &screens);
+            start(&mut coarse, &screens);
             let mut expected = Vec::new();
             while fine.is_flying() {
-                expected.extend(fine.tick(0.016, &[screen()], true));
+                expected.extend(fine.tick(0.016, &screens, true));
             }
-            assert_eq!(coarse.tick(10_000.0, &[screen()], true), expected);
+            assert_eq!(coarse.tick(10_000.0, &screens, true), expected);
             assert!(!coarse.is_flying());
-            assert!(coarse.tick(0.0, &[screen()], true).is_empty());
+            assert!(coarse.tick(0.0, &screens, true).is_empty());
             assert!((90.0..210.0).contains(&coarse.wait));
         }
     }
@@ -847,13 +1144,14 @@ mod tests {
         };
         let mut santa = SantaFlight::new(7);
         start(&mut santa, &[screen()]);
-        let gifts = santa.tick(20.0, &[other, invalid, screen()], true);
+        let gifts = santa.tick(20.0, &[invalid, invalid, screen()], true);
         assert!(!gifts.is_empty());
         assert!(gifts.iter().all(|gift| gift.screen == 2));
 
         for replacement in [
             vec![],
             vec![other],
+            vec![screen(), other],
             vec![Rect {
                 right: 1,
                 ..screen()
@@ -911,20 +1209,29 @@ mod tests {
             assert!((pixel >> 8 & 255) <= alpha);
             assert!((pixel & 255) <= alpha);
         }
-        let flight = santa.flight.as_mut().unwrap();
-        flight.rightward = !flight.rightward;
-        let reflected = santa.frame().unwrap();
+        let mut unmirrored = vec![0; frame.pixels.len()];
+        let flight = santa.flight.as_ref().unwrap();
+        draw_sleigh(
+            &mut Art {
+                pixels: &mut unmirrored,
+                stride: frame.width,
+                scale: flight.scale,
+                mirror: false,
+            },
+            (flight.age * 7.0) as usize % 4,
+            flight.releases.len() - flight.released,
+        );
         for y in 0..frame.height {
             for x in 0..frame.width {
                 assert_eq!(
                     frame.pixels[y * frame.width + x],
-                    reflected.pixels[y * frame.width + frame.width - 1 - x]
+                    unmirrored[y * frame.width + frame.width - 1 - x]
                 );
             }
         }
         santa.flight.as_mut().unwrap().age += 1.0 / 7.0;
         let moving = santa.frame().unwrap();
-        assert_ne!(moving.pixels, reflected.pixels);
+        assert_ne!(moving.pixels, frame.pixels);
         let capacity = frame.pixels.capacity();
         santa.tick(0.0, &[screen()], false);
         assert!(!santa.frame_into(&mut frame));

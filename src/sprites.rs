@@ -11,7 +11,7 @@ use crate::font;
 pub const WIDTH: usize = 16;
 pub const HEIGHT: usize = 10;
 /// Empty space around the pet's box for particles, hops and the lifted hand.
-pub const PAD_X: usize = 4;
+pub const PAD_X: usize = 6;
 pub const PAD_TOP: usize = 22;
 pub const CANVAS_W: usize = WIDTH + 2 * PAD_X;
 pub const CANVAS_H: usize = HEIGHT + PAD_TOP;
@@ -810,13 +810,14 @@ pub enum Bubble {
     Yay,
     Om,
     Battery,
+    Update,
     /// The time on the hour, 0 to 23.
     Hour(u8),
 }
 
 impl Bubble {
     /// The bubble's words; returns how many bytes of `text` are used.
-    pub fn text(self, text: &mut [u8; 5]) -> usize {
+    pub fn text(self, text: &mut [u8; 6]) -> usize {
         let words: &[u8] = match self {
             Bubble::Hi => b"hi!",
             Bubble::Zzz => b"zzz",
@@ -828,6 +829,7 @@ impl Bubble {
             Bubble::Hic => b"hic",
             Bubble::Yay => b"yay",
             Bubble::Om => b"om",
+            Bubble::Update => b"update",
             Bubble::Hour(hour) => {
                 let hour = hour % 24;
                 let digits = [b'0' + hour / 10, b'0' + hour % 10, b':', b'0', b'0'];
@@ -1018,7 +1020,7 @@ pub fn compose(view: &View, canvas: &mut Canvas) {
 /// A rounded bubble with a small tail, centred over the pet and ending one
 /// row above `head_row` when there is room.
 fn draw_bubble(canvas: &mut Canvas, bubble: Bubble, head_row: i32) {
-    let mut text = [0u8; 5];
+    let mut text = [0u8; 6];
     let length = bubble.text(&mut text);
     let art = bubble.art();
     let content = if art.is_empty() {
@@ -2576,10 +2578,19 @@ mod tests {
             Bubble::Yay,
             Bubble::Om,
             Bubble::Battery,
+            Bubble::Update,
             Bubble::Hour(7),
             Bubble::Hour(23),
         ];
         for bubble in all {
+            let mut buffer = [0u8; 6];
+            let length = bubble.text(&mut buffer);
+            let content = if bubble.art().is_empty() {
+                font::width(&buffer[..length])
+            } else {
+                bubble.art()[0].len()
+            };
+            assert!(content.max(7) + 4 <= CANVAS_W, "{bubble:?} is clipped");
             for hat in [false, true] {
                 for pose in [Pose::Stand, Pose::Sit, Pose::Lie] {
                     let text = view_text(&View {
@@ -2593,11 +2604,13 @@ mod tests {
                 }
             }
         }
-        let mut text = [0u8; 5];
+        let mut text = [0u8; 6];
         assert_eq!(Bubble::Hour(7).text(&mut text), 4);
         assert_eq!(&text[..4], b"7:00");
         assert_eq!(Bubble::Hour(23).text(&mut text), 5);
-        assert_eq!(&text, b"23:00");
+        assert_eq!(&text[..5], b"23:00");
+        assert_eq!(Bubble::Update.text(&mut text), 6);
+        assert_eq!(&text, b"update");
         let bare = view_text(&View::default());
         let hi = view_text(&View {
             bubble: Bubble::Hi,

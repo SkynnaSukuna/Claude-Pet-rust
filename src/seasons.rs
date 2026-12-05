@@ -101,8 +101,9 @@ pub struct LandingSurface {
 
 /// Persistent seasonal material on a visible window edge.
 ///
-/// The historical name is retained for renderer compatibility. `amount` is in
-/// Field units, not a visual block count; leaves, petals and fluff also settle.
+/// `amount` uses the same units as Field: six square pixels per unit.
+/// `blocks` is a legacy bounded decorative hint, never the snow volume or height.
+/// Leaves, petals and fluff also settle.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WindowSnow {
     pub x: f32,
@@ -156,6 +157,7 @@ pub struct Weather {
     debris: Vec<MaterialDebris>,
     debris_scratch: Vec<MaterialDebris>,
     last_pet: Option<crate::seasonal::Pet>,
+    shared_snow: bool,
 }
 
 impl Weather {
@@ -182,6 +184,7 @@ impl Weather {
             debris: Vec::with_capacity(MAX_MATERIAL_DEBRIS),
             debris_scratch: Vec::with_capacity(MAX_MATERIAL_DEBRIS),
             last_pet: None,
+            shared_snow: false,
         }
     }
 
@@ -231,6 +234,137 @@ impl Weather {
 
     pub fn debris(&self) -> &[MaterialDebris] {
         &self.debris
+    }
+
+    pub fn set_shared_snow(&mut self, enabled: bool) {
+        self.shared_snow = enabled;
+    }
+
+    pub fn take_crossing_snow(&mut self) -> Vec<crate::seasonal::SnowTransfer> {
+        if !self.shared_snow || self.season != Season::Winter {
+            return Vec::new();
+        }
+        let mut outgoing = Vec::new();
+        self.debris.retain(|snow| {
+            let p = snow.particle;
+            if p.kind == ParticleKind::Snowflake && (p.x < 0.0 || p.x >= self.width as f32) {
+                outgoing.push(crate::seasonal::SnowTransfer {
+                    x: p.x,
+                    y: p.y,
+                    vx: p.vx,
+                    vy: p.vy,
+                    amount: snow.amount,
+                });
+                false
+            } else {
+                true
+            }
+        });
+        outgoing
+    }
+
+    pub fn receive_snow(&mut self, snow: crate::seasonal::SnowTransfer) {
+        if self.season != Season::Winter || !snow.is_valid() {
+            return;
+        }
+        self.push_debris(MaterialDebris {
+            particle: Particle {
+                x: snow.x,
+                y: snow.y,
+                vx: snow.vx,
+                vy: snow.vy,
+                size: 4.0,
+                angle: 0.0,
+                spin: 0.0,
+                phase: 0.0,
+                kind: ParticleKind::Snowflake,
+            },
+            amount: snow.amount,
+            ignore_key: None,
+            ignore_for: 0.0,
+        });
+    }
+
+    /// Scoop real window snow at a screen-local point. Leaves and other kinds
+    /// are unaffected. Volume is integrated against the same mound profile
+    /// used by the renderer, then removed exactly once from its host.
+    pub fn take_window_snow(&mut self, x: f32, y: f32, radius: f32) -> f32 {
+        if ![x, y, radius].iter().all(|v| v.is_finite()) || radius <= 0.0 {
+            return 0.0;
+        }
+        let snapshot = self.window_snow.clone();
+        let mut taken = 0.0;
+        for index in (0..snapshot.len()).rev() {
+            let pile = snapshot[index];
+            if pile.kind != ParticleKind::Snowflake {
+                continue;
+            }
+            let left = (x - radius).floor();
+            let right = (x + radius).ceil();
+            let mut area = 0.0;
+            let step = ((right - left) / 512.0).max(1.0);
+            let mut column = left + step * 0.5;
+            while column < right {
+                let dx = column - x;
+                let circle = (radius * radius - dx * dx).max(0.0).sqrt();
+                let height = crate::seasonal::snow_mound_height(column - pile.x, pile.amount);
+                let total_height: f32 = snapshot
+                    .iter()
+                    .filter(|other| other.kind == ParticleKind::Snowflake && other.y == pile.y)
+                    .map(|other| crate::seasonal::snow_mound_height(column - other.x, other.amount))
+                    .sum();
+                if total_height > 0.0 {
+                    // Same-level piles add in the renderer. Share the scoop
+                    // proportionally, so their visible common crest is pickable.
+                    let overlap =
+                        (pile.y.min(y + circle) - (pile.y - total_height).max(y - circle)).max(0.0);
+                    area += overlap * height / total_height * step;
+                }
+                column += step;
+            }
+            let amount = (area / crate::seasonal::MATERIAL_CELL_WIDTH).min(pile.amount);
+            if amount <= 0.0 {
+                continue;
+            }
+            taken += amount;
+            let remaining = pile.amount - amount;
+            if remaining <= 0.00001 {
+                self.window_snow.swap_remove(index);
+                self.supports.swap_remove(index);
+                taken += remaining;
+            } else {
+                self.window_snow[index].amount = remaining;
+                self.window_snow[index].blocks = material_blocks(remaining, self.season);
+            }
+        }
+        taken
+    }
+
+    /// Insert a released handful at the cursor, retaining its real volume in
+    /// the bounded conservative debris pool until a ledge or floor receives it.
+    pub fn drop_snow(&mut self, x: f32, y: f32, amount: f32) {
+        if self.season != Season::Winter
+            || ![x, y, amount].iter().all(|v| v.is_finite())
+            || amount <= 0.0
+        {
+            return;
+        }
+        self.push_debris(MaterialDebris {
+            particle: Particle {
+                x,
+                y,
+                vx: 0.0,
+                vy: 20.0,
+                size: 4.0,
+                angle: 0.0,
+                spin: 0.0,
+                phase: 0.0,
+                kind: ParticleKind::Snowflake,
+            },
+            amount,
+            ignore_key: None,
+            ignore_for: 0.0,
+        });
     }
 
     /// Push nearby airborne particles without capturing desktop mouse input.
@@ -284,10 +418,21 @@ impl Weather {
             let speed = vx.hypot(vy);
             for index in (0..self.window_snow.len()).rev() {
                 let pile = self.window_snow[index];
-                let center_y = pile.y - pile_height(pile) * 0.5;
+                let height = if pile.kind == ParticleKind::Snowflake {
+                    self.window_snow
+                        .iter()
+                        .filter(|other| other.kind == ParticleKind::Snowflake && other.y == pile.y)
+                        .map(|other| {
+                            crate::seasonal::snow_mound_height(pile.x - other.x, other.amount)
+                        })
+                        .sum()
+                } else {
+                    pile_height(pile)
+                };
+                let center_y = pile.y - height * 0.5;
                 let distance =
                     segment_distance(pile.x, center_y, from.0, from.1, pointer.x, pointer.y);
-                let radius = 14.0 + pile_height(pile) * 0.5;
+                let radius = 14.0 + height * 0.5;
                 if distance >= radius {
                     continue;
                 }
@@ -568,13 +713,20 @@ impl Weather {
             })
         {
             let pile = &mut self.window_snow[index];
-            let accepted =
-                amount.min((precipitation_amount(self.season) * 16.0 - pile.amount).max(0.0));
+            let accepted = if kind == ParticleKind::Snowflake {
+                amount
+            } else {
+                amount.min((precipitation_amount(self.season) * 16.0 - pile.amount).max(0.0))
+            };
             pile.amount += accepted;
             pile.blocks = material_blocks(pile.amount, self.season);
             amount - accepted
         } else if self.window_snow.len() < MAX_WINDOW_MATERIAL {
-            let accepted = amount.min(precipitation_amount(self.season) * 16.0);
+            let accepted = if kind == ParticleKind::Snowflake {
+                amount
+            } else {
+                amount.min(precipitation_amount(self.season) * 16.0)
+            };
             self.window_snow.push(WindowSnow {
                 x,
                 y: surface.y,
@@ -700,6 +852,13 @@ impl Weather {
             p.x += p.vx * dt;
             p.y += p.vy * dt;
             p.angle = wrap_angle(p.angle + (p.spin + p.phase.cos() * flutter * 0.035) * dt);
+            if self.shared_snow && p.kind == ParticleKind::Snowflake && (p.x < 0.0 || p.x >= width)
+            {
+                // The native host routes this aggregate before any local floor
+                // can steal it. Standalone simulations retain wall reflection.
+                self.push_debris(debris);
+                continue;
+            }
             if p.x < 0.0 {
                 p.x = 0.0;
                 p.vx = p.vx.abs() * 0.25;
@@ -871,7 +1030,11 @@ fn material_blocks(amount: f32, season: Season) -> u8 {
 }
 
 fn pile_height(pile: WindowSnow) -> f32 {
-    ((pile.blocks as f32 / 4.0).ceil() * 4.0).clamp(4.0, 16.0)
+    if pile.kind == ParticleKind::Snowflake {
+        crate::seasonal::snow_mound_height(0.0, pile.amount)
+    } else {
+        ((pile.blocks as f32 / 4.0).ceil() * 4.0).clamp(4.0, 16.0)
+    }
 }
 
 fn valid_surface(surface: &LandingSurface) -> bool {
@@ -1490,6 +1653,7 @@ mod tests {
             weather.deposit_window_material(84.0, surface, ParticleKind::AutumnLeaf, 300.0);
         assert_eq!(weather.window_snow()[0].amount + leftover, 312.0);
         assert_eq!(weather.window_snow()[0].blocks, 16);
+        assert_eq!(leftover, 120.0);
         for index in 0..MAX_MATERIAL_DEBRIS + 40 {
             weather.push_debris(MaterialDebris {
                 particle: Particle {
@@ -1543,6 +1707,83 @@ mod tests {
         assert!(weather.debris().is_empty());
         assert!(weather.window_snow().is_empty());
         assert!(weather.landing_amounts().is_empty());
+    }
+
+    #[test]
+    fn unlimited_window_snow_and_scooping_share_the_ground_volume_units() {
+        let (mut weather, surface) =
+            resting_weather(Season::Winter, ParticleKind::Snowflake, 10_000.0);
+        assert_eq!(weather.window_snow()[0].amount, 10_000.0);
+        assert!(pile_height(weather.window_snow()[0]) > 16.0);
+        assert_eq!(
+            weather.deposit_window_material(84.0, surface, ParticleKind::Snowflake, 10_000.0),
+            0.0
+        );
+        let before = mass(&weather);
+        let taken = weather.take_window_snow(84.0, 55.0, 20.0);
+        assert!(taken > 0.0 && taken < before);
+        assert!((mass(&weather) + taken - before).abs() < 0.01);
+        weather.drop_snow(200.0, 40.0, taken);
+        assert!((mass(&weather) - before).abs() < 0.01);
+        let mut ground = 0.0;
+        for _ in 0..2000 {
+            weather.tick_with_surfaces(0.02, 300, 240, &[surface]);
+            assert!((mass(&weather) + ground - before).abs() < 0.02);
+            ground += weather
+                .landing_amounts()
+                .iter()
+                .map(|v| v.amount)
+                .sum::<f32>();
+            if weather.debris().is_empty() {
+                break;
+            }
+        }
+        assert!((ground - taken).abs() < 0.02);
+    }
+
+    #[test]
+    fn a_combined_window_snow_crest_can_be_scooped_above_each_individual_mound() {
+        let (mut weather, surface) =
+            resting_weather(Season::Winter, ParticleKind::Snowflake, 112.0);
+        weather.deposit_window_material(94.0, surface, ParticleKind::Snowflake, 112.0);
+        let single = crate::seasonal::snow_mound_height(0.0, 112.0);
+        let before = mass(&weather);
+        let taken = weather.take_window_snow(89.0, surface.y - single * 1.5, 3.0);
+        assert!(taken > 0.0, "visible upper crest must be reachable");
+        assert!((mass(&weather) + taken - before).abs() < 0.001);
+    }
+
+    #[test]
+    fn detached_snow_crosses_monitors_once_with_its_conserved_volume() {
+        let mut source = Weather::new(1);
+        source.set_season(Season::Winter);
+        source.tick(0.0, 300, 240);
+        source.particles.clear();
+        source.set_shared_snow(true);
+        source.receive_snow(crate::seasonal::SnowTransfer {
+            x: 299.0,
+            y: 80.0,
+            vx: 400.0,
+            vy: 10.0,
+            amount: 12.5,
+        });
+        source.tick(0.02, 300, 240);
+        let crossing = source.take_crossing_snow();
+        assert_eq!(crossing.len(), 1);
+        assert!(source.take_crossing_snow().is_empty());
+        assert!(source.debris().is_empty());
+        let mut target = Weather::new(2);
+        target.set_season(Season::Winter);
+        target.tick(0.0, 300, 240);
+        target.particles.clear();
+        target.receive_snow(crate::seasonal::SnowTransfer {
+            x: crossing[0].x - 300.0,
+            ..crossing[0]
+        });
+        assert_eq!(target.debris().len(), 1);
+        assert_eq!(mass(&target), 12.5);
+        assert_eq!(target.debris()[0].particle.vx, crossing[0].vx);
+        assert_eq!(target.debris()[0].particle.vy, crossing[0].vy);
     }
 
     #[test]

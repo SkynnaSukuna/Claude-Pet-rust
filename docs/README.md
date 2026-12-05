@@ -9,6 +9,7 @@
 - [`patpat.gif`](images/patpat.gif) — 40 кадров настоящего состояния `Brain`:
   удержание PatPat, затем отпускание.
 - [`harness.png`](images/harness.png) — отрисованное состояние питомца с ноутбуком.
+- [`update.png`](images/update.png) — полная реплика `update`, отрисованная примером `pet_preview`.
 - [`banner.png`](images/banner.png) — оформление README со спрайтом из приложения.
 
 Галерея и демонстрации поведения используют однотонный фон для читаемости.

@@ -69,6 +69,23 @@ a202aed1183f08171ddabf48aea153e0e17b342a79092603044446d5b4f06bb5
   Для распространяемого здесь компонента используется вариант MIT.
 - Уведомление и полный текст MIT: [`licenses/windows-rs-MIT.txt`](licenses/windows-rs-MIT.txt).
 
+## Проверка обновлений: Serde и JSON
+
+Разбор ответа GitHub использует `serde`, `serde_core`, `serde_derive` и `serde_json`
+([serde-rs](https://github.com/serde-rs)), а также `itoa`, `memchr`, `zmij` и `syn`.
+Точные версии зафиксированы в [`Cargo.lock`](Cargo.lock). Для этих зависимостей выбран
+вариант **MIT**; полные тексты из соответствующих опубликованных пакетов сохранены
+в [`licenses`](licenses/):
+
+- [`serde-1.0.229-MIT.txt`](licenses/serde-1.0.229-MIT.txt),
+  [`serde_core-1.0.229-MIT.txt`](licenses/serde_core-1.0.229-MIT.txt),
+  [`serde_derive-1.0.229-MIT.txt`](licenses/serde_derive-1.0.229-MIT.txt);
+- [`serde_json-1.0.154-MIT.txt`](licenses/serde_json-1.0.154-MIT.txt);
+- [`itoa-1.0.19-MIT.txt`](licenses/itoa-1.0.19-MIT.txt);
+- [`memchr-2.8.3-MIT.txt`](licenses/memchr-2.8.3-MIT.txt) — Andrew Gallant;
+- [`zmij-1.0.23-MIT.txt`](licenses/zmij-1.0.23-MIT.txt);
+- [`syn-3.0.10-MIT.txt`](licenses/syn-3.0.10-MIT.txt) — компонент сборки derive.
+
 ## Стандартная библиотека Rust
 
 Собранный EXE содержит стандартную библиотеку Rust.

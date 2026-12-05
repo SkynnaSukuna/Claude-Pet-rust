@@ -16,6 +16,7 @@ pub mod seasonal;
 pub mod seasons;
 pub mod shell;
 pub mod sprites;
+pub mod update;
 
 #[cfg(windows)]
 pub mod win;

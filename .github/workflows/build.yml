@@ -76,6 +76,14 @@ jobs:
               --title "Latest build — Windows x64" --target "$COMMIT_SHA" --notes-file release-notes.md
           fi
           gh release upload latest-build dist/* --repo "$REPOSITORY" --clobber
+          # The fixed tag advertises one current runtime version, not a history of ZIPs.
+          while IFS= read -r asset; do
+            if [[ "$asset" == clawdpet-*-windows-x64.zip || "$asset" == Claude-Pet-rust-*-source.zip ]]; then
+              if [[ ! -f "dist/$asset" ]]; then
+                gh release delete-asset latest-build "$asset" --repo "$REPOSITORY" --yes
+              fi
+            fi
+          done < <(gh release view latest-build --repo "$REPOSITORY" --json assets --jq '.assets[].name')
           gh release edit latest-build --repo "$REPOSITORY" --prerelease \
             --title "Latest build — Windows x64" --notes-file release-notes.md
           gh api --method PATCH "repos/$REPOSITORY/git/refs/tags/latest-build" \

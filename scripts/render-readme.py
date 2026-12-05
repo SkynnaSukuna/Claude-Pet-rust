@@ -78,7 +78,9 @@ for path in paths:
     frame = Image.new("RGB", (400, 380), BG)
     draw = ImageDraw.Draw(frame)
     label(draw, (28, 14), "Ctrl + ЛКМ", 23, CORAL, True)
-    pet = Image.open(path).convert("RGB").crop((0, 96, 288, 384))
+    pet = Image.open(path).convert("RGB")
+    left = (pet.width - 288) // 2
+    pet = pet.crop((left, 96, left + 288, 384))
     frame.paste(pet, (56, 44))
     label(draw, (28, 345), "Удерживайте для повторения", 17, MUTED)
     frames.append(frame)
@@ -86,8 +88,11 @@ frames[0].save(OUT / "patpat.gif", save_all=True, append_images=frames[1:], dura
 card = Image.new("RGB", (400, 380), BG)
 draw = ImageDraw.Draw(card)
 label(draw, (28, 14), "DeepSeek Harness", 23, CORAL, True)
-pet = Image.open(WORK / "pet" / "harness.ppm").convert("RGB").crop((0, 96, 288, 384))
+pet = Image.open(WORK / "pet" / "harness.ppm").convert("RGB")
+left = (pet.width - 288) // 2
+pet = pet.crop((left, 96, left + 288, 384))
 card.paste(pet, (56, 44))
 label(draw, (28, 345), "Печатает, пока работает модель", 17, MUTED)
 card.save(OUT / "harness.png", optimize=True)
+Image.open(WORK / "pet" / "update.ppm").convert("RGB").save(OUT / "update.png", optimize=True)
 print("README previews composed in", OUT)
