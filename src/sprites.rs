@@ -873,6 +873,9 @@ pub struct View {
     pub bubble: Bubble,
     pub hat: bool,
     pub headphones: bool,
+    /// 0 is bare, 1..=4 rotate the snow coat around the real body.
+    pub snowball: u8,
+    pub leaf_crown: bool,
     pub pat: Option<crate::patpat::Frame>,
     pub particles: [Speck; MAX_PARTICLES],
 }
@@ -1012,8 +1015,47 @@ pub fn compose(view: &View, canvas: &mut Canvas) {
         let top = from + top;
         stamp(&mut canvas.cells, art, PAD_X as i32 + dx + left, top, 0);
     }
+    if view.snowball != 0 {
+        snow_coat(canvas, view.snowball);
+    }
+    if view.leaf_crown && view.tilt == 0 && !view.flip {
+        let crown = ["R...Y...E", "RR.YYY.EE", ".RRYYYE..", "..TTTTT.."];
+        stamp(&mut canvas.cells, &crown, PAD_X as i32 + 4, head_row - 4, 0);
+    }
     if view.bubble != Bubble::None {
         draw_bubble(canvas, view.bubble, head_row);
+    }
+}
+
+/// A pixel snowball with an opening for the pet's orange face. Its outline
+/// fits the ordinary clickable pet canvas, including at the smallest size.
+fn snow_coat(canvas: &mut Canvas, frame: u8) {
+    let cx = CANVAS_W as i32 / 2;
+    let cy = CANVAS_H as i32 - 10;
+    for y in -10_i32..=9 {
+        for x in -10_i32..=9 {
+            let distance = (x * 2 + 1).pow(2) + (y * 2 + 1).pow(2);
+            if distance > 400 {
+                continue;
+            }
+            let row = (cy + y) as usize;
+            let column = (cx + x) as usize;
+            let existing = canvas.cells[row][column];
+            let face = existing != 0 && distance < 145;
+            if !face {
+                canvas.cells[row][column] = if distance > 320 { BLUE } else { WHITE };
+            }
+        }
+    }
+    let marks = match (frame - 1) % 4 {
+        0 => [(-6, -5), (5, -3), (2, 7)],
+        1 => [(5, -6), (3, 5), (-7, 2)],
+        2 => [(6, 5), (-5, 3), (-2, -7)],
+        _ => [(-5, 6), (-3, -5), (7, -2)],
+    };
+    for (x, y) in marks {
+        canvas.cells[(cy + y) as usize][(cx + x) as usize] = GREY;
+        canvas.cells[(cy + y) as usize][(cx + x + 1) as usize] = GREY;
     }
 }
 

@@ -2,6 +2,9 @@
 //! The native overlay supplies a work-area floor, pointer and the real pet.
 
 pub mod autumn;
+pub mod easter;
+pub(crate) mod material;
+mod portrait;
 pub mod spring;
 pub mod summer;
 pub mod winter;
@@ -35,6 +38,8 @@ pub struct Pet {
     pub facing: i8,
     pub available: bool,
     pub grounded: bool,
+    /// Physical support is a window ledge rather than the desktop terrain.
+    pub on_ledge: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -60,6 +65,11 @@ pub enum PetAction {
     Relax,
     Bubbles,
     Sad,
+    SnowRide,
+    SnowEscape,
+    Tribute,
+    SkyWatch,
+    Royal,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -103,6 +113,55 @@ impl SnowTransfer {
 /// are conserved when material moves between a ledge, debris and the ground.
 pub const MATERIAL_CELL_WIDTH: f32 = 6.0;
 
+/// One contact applies a small conservative deformation in desktop pixels.
+#[derive(Clone, Copy, Debug)]
+pub struct SnowLoad {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub fraction: f32,
+}
+
+/// Immutable desktop-coordinate snapshot shared by pet and decoration physics.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SnowProfile {
+    pub left: f32,
+    pub floor: f32,
+    width: f32,
+    cells: Vec<f32>,
+}
+
+impl SnowProfile {
+    pub fn covers(&self, x: f32) -> bool {
+        x.is_finite() && x >= self.left && x <= self.left + self.width
+    }
+
+    pub fn depth_at(&self, x: f32) -> Option<f32> {
+        if !self.covers(x) || self.cells.is_empty() {
+            return None;
+        }
+        let position = (x - self.left) / MATERIAL_CELL_WIDTH - 0.5;
+        if position <= 0.0 {
+            return Some(self.cells[0]);
+        }
+        let index = position.floor() as usize;
+        let left = *self.cells.get(index)?;
+        let right = self.cells.get(index + 1).copied().unwrap_or(left);
+        let blend = position.fract();
+        let blend = blend * blend * (3.0 - 2.0 * blend);
+        Some(left + (right - left) * blend)
+    }
+
+    pub fn surface_at(&self, x: f32) -> Option<f32> {
+        Some(self.floor - self.depth_at(x)?)
+    }
+
+    pub fn snow_surface_at(&self, x: f32) -> Option<f32> {
+        let depth = self.depth_at(x)?;
+        (depth > 0.01).then_some(self.floor - depth)
+    }
+}
+
 /// A ground coating with bounded cell count and unrestricted material depth.
 /// A cell stores mean depth over six pixels: visible area = 6 * total().
 #[derive(Clone, Debug, Default)]
@@ -111,8 +170,6 @@ pub struct Field {
     pub floor: f32,
     cells: Vec<f32>,
     reach_margin: f32,
-    /// Other seasons retain their compact leaf/petal coating.
-    compact: bool,
 }
 
 impl Field {
@@ -137,6 +194,17 @@ impl Field {
     }
     pub fn cells(&self) -> &[f32] {
         &self.cells
+    }
+    pub fn profile(&self, left: f32, floor: f32) -> Option<SnowProfile> {
+        if !left.is_finite() || !floor.is_finite() || self.cells.is_empty() {
+            return None;
+        }
+        Some(SnowProfile {
+            left,
+            floor,
+            width: self.width,
+            cells: self.cells.clone(),
+        })
     }
     pub fn total(&self) -> f32 {
         self.cells.iter().map(|&v| f64::from(v)).sum::<f64>() as f32
@@ -192,28 +260,52 @@ impl Field {
             *cell += add;
             remaining -= add;
         }
-        // Keep the rounding remainder in the centre; no maximum snow height.
+        // Keep the rounding remainder in the centre; no material-height cap.
         self.cells[index] += remaining.max(0.0);
-        if self.compact {
-            let mut overflow = 0.0;
-            for cell in &mut self.cells {
-                let excess = (*cell - 64.0).max(0.0);
-                *cell -= excess;
-                overflow += excess;
-            }
-            for distance in 0..self.cells.len() {
-                if overflow <= 0.00001 {
-                    break;
-                }
-                for candidate in [index.checked_sub(distance), index.checked_add(distance)] {
-                    if let Some(cell) = candidate.and_then(|i| self.cells.get_mut(i)) {
-                        let stored = overflow.min((64.0 - *cell).max(0.0));
-                        *cell += stored;
-                        overflow -= stored;
-                    }
-                }
-            }
+    }
+
+    /// Slightly compact a footprint without removing any material. The small
+    /// amount pushed out of the footprint is shared between two side bands.
+    pub fn press(&mut self, x: f32, radius: f32, fraction: f32) -> f32 {
+        if ![x, radius, fraction].iter().all(|v| v.is_finite())
+            || radius <= 0.0
+            || fraction <= 0.0
+            || self.cells.is_empty()
+        {
+            return 0.0;
         }
+        let center = (x / MATERIAL_CELL_WIDTH)
+            .floor()
+            .clamp(0.0, (self.cells.len() - 1) as f32) as isize;
+        let reach = (radius / MATERIAL_CELL_WIDTH)
+            .ceil()
+            .clamp(1.0, self.cells.len() as f32) as isize;
+        let start = (center - reach).max(0) as usize;
+        let end = (center + reach + 1).min(self.cells.len() as isize) as usize;
+        let mut displaced = 0.0_f64;
+        for (offset, cell) in self.cells[start..end].iter_mut().enumerate() {
+            let cell_x = (start + offset) as f32 * MATERIAL_CELL_WIDTH + MATERIAL_CELL_WIDTH * 0.5;
+            let distance = ((cell_x - x).abs() / radius).min(1.0);
+            let footprint = (1.0 - distance * distance).max(0.0);
+            let fraction = fraction.clamp(0.0, 0.12);
+            let take = (*cell * fraction).min(3.0 * fraction / 0.08) * footprint;
+            *cell -= take;
+            displaced += f64::from(take);
+        }
+        let displaced = displaced as f32;
+        if displaced <= 0.0 {
+            return 0.0;
+        }
+        let side_distance = (reach + 2).max(2);
+        let left = (center - side_distance).clamp(0, self.cells.len() as isize - 1) as usize;
+        let right = (center + side_distance).clamp(0, self.cells.len() as isize - 1) as usize;
+        if left == right {
+            self.cells[left] += displaced;
+        } else {
+            self.cells[left] += displaced * 0.5;
+            self.cells[right] += displaced - displaced * 0.5;
+        }
+        displaced
     }
 
     /// Remove only coating inside a circular scoop. Returned units remain
@@ -377,34 +469,63 @@ impl Canvas<'_> {
         }
     }
 
-    /// A crisp scanline disc used by detailed winter pixel art.
+    /// Draw a crisp scanline disc, clipping rows to the viewport rather than
+    /// imposing a radius limit on large accumulated mounds.
     pub fn detail_disc(&mut self, x: f32, y: f32, radius: f32, color: u32) {
-        if ![x, y, radius].iter().all(|value| value.is_finite()) {
+        if self.stride == 0 || ![x, y, radius].iter().all(|value| value.is_finite()) {
             return;
         }
-        let radius = radius.clamp(0.0, 160.0);
-        let rows = radius.ceil() as i32;
-        for dy in -rows..=rows {
-            let distance_y = dy as f32 + 0.5;
-            if distance_y.abs() > radius {
+        let height = self.pixels.len() / self.stride;
+        let radius = f64::from(radius.max(0.0));
+        if height == 0 || radius == 0.0 {
+            return;
+        }
+        let y = f64::from(y);
+        let first = (y - radius - 0.5).ceil().clamp(0.0, height as f64) as usize;
+        let last = (y + radius - 0.5).floor().clamp(-1.0, height as f64 - 1.0) as isize;
+        if first as isize > last {
+            return;
+        }
+        let radius_squared = radius * radius;
+        for row in first..=last as usize {
+            let dy = row as f64 + 0.5 - y;
+            let remaining = radius_squared - dy * dy;
+            if remaining <= 0.0 {
                 continue;
             }
-            let half = (radius * radius - distance_y * distance_y).sqrt();
-            self.detail_rect(x - half, y + dy as f32, half * 2.0, 1.0, color);
+            let half = remaining.sqrt();
+            let left = (f64::from(x) - half).clamp(0.0, self.stride as f64) as f32;
+            let right = (f64::from(x) + half).clamp(0.0, self.stride as f64) as f32;
+            self.detail_rect(left, row as f32, right - left, 1.0, color);
         }
     }
 
     pub fn disc(&mut self, x: f32, y: f32, radius: f32, color: u32) {
-        let radius = radius.clamp(0.0, 160.0) as i32;
-        for dy in -radius..=radius {
-            let half = ((radius * radius - dy * dy) as f32).sqrt() as i32;
-            self.rect(
-                x - half as f32,
-                y + dy as f32,
-                (half * 2 + 1) as f32,
-                1.0,
-                color,
-            );
+        if self.stride == 0 || ![x, y, radius].iter().all(|value| value.is_finite()) {
+            return;
+        }
+        let height = self.pixels.len() / self.stride;
+        let radius = f64::from(radius.max(0.0));
+        if height == 0 || radius == 0.0 {
+            return;
+        }
+        let y = f64::from(y);
+        let first = (y - radius - 0.5).ceil().clamp(0.0, height as f64) as usize;
+        let last = (y + radius - 0.5).floor().clamp(-1.0, height as f64 - 1.0) as isize;
+        if first as isize > last {
+            return;
+        }
+        let radius_squared = radius * radius;
+        for row in first..=last as usize {
+            let dy = row as f64 + 0.5 - y;
+            let remaining = radius_squared - dy * dy;
+            if remaining <= 0.0 {
+                continue;
+            }
+            let half = remaining.sqrt();
+            let left = (f64::from(x) - half).clamp(0.0, self.stride as f64) as f32;
+            let right = (f64::from(x) + half).clamp(0.0, self.stride as f64) as f32;
+            self.rect(left, row as f32, right - left, 1.0, color);
         }
     }
     pub fn line(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, thickness: f32, color: u32) {
@@ -533,9 +654,7 @@ impl Cleaner {
         Some(range)
     }
     pub fn mound_radius(&self) -> f32 {
-        (self.material * 6.0 / std::f32::consts::PI)
-            .sqrt()
-            .min(130.0)
+        (self.material * 6.0 / std::f32::consts::PI).sqrt()
     }
     fn mound_center_offset(&self) -> f32 {
         let radius = self.mound_radius();
@@ -677,6 +796,7 @@ pub struct Scene {
     cleaner_managed: bool,
     cleaner_reaction: bool,
     shared_snow: bool,
+    pub easter: easter::EasterEggs,
 }
 
 impl Scene {
@@ -697,6 +817,7 @@ impl Scene {
             cleaner_managed: false,
             cleaner_reaction: false,
             shared_snow: false,
+            easter: easter::EasterEggs::new(seed),
         }
     }
     pub fn set_season(&mut self, season: Season) {
@@ -704,8 +825,9 @@ impl Scene {
             return;
         }
         self.season = season;
+        self.easter.cancel(&mut self.field);
+        self.easter = easter::EasterEggs::new(self.seed ^ season as u64);
         self.field.clear();
-        self.field.compact = season != Season::Winter;
         let rewards = self.winter.reward_counts();
         self.winter = winter::Winter::new(self.seed ^ 71);
         self.winter.restore_rewards(rewards);
@@ -847,9 +969,7 @@ impl Scene {
         if let Some(pet) = input.pet {
             self.field.set_reach(pet.width);
         }
-        if self.season == Season::Winter {
-            self.field.relax_snow(dt);
-        }
+        self.field.relax_snow(dt);
         let floor = input.floor;
         let winter = self.season == Season::Winter;
         let shared = self.shared_snow && winter;
@@ -922,7 +1042,7 @@ impl Scene {
             let previous = self.last_pet;
             let dx = previous.map_or(0.0, |old| pet.x - old.x);
             let landed = previous.is_some_and(|old| !old.grounded) && pet.grounded;
-            if pet.grounded && (pet.y - floor).abs() <= 12.0 && dt > 0.0 {
+            if !winter && pet.grounded && (pet.y - floor).abs() <= 12.0 && dt > 0.0 {
                 let half = pet.width * 0.34;
                 let pressure = 1.0 - (-dt * if landed { 90.0 } else { 36.0 }).exp();
                 let mut displaced = Vec::new();
@@ -962,23 +1082,75 @@ impl Scene {
                     }
                 }
             }
+            if winter && pet.grounded && dt > 0.0 {
+                let snow_surface = floor - self.field.height_at(pet.x);
+                if (pet.y - snow_surface).abs() <= 12.0 {
+                    let pressure = if landed || previous.is_none() {
+                        0.08
+                    } else if dx.abs() > 0.15 {
+                        (dt * 0.04).min(0.004)
+                    } else {
+                        0.0
+                    };
+                    if pressure > 0.0 {
+                        self.field.press(pet.x, pet.width * 0.34, pressure);
+                    }
+                }
+            }
             self.last_pet = Some(pet);
         } else {
             self.last_pet = None;
         }
-        if self.cleaner_reaction {
+        let egg_request = self.easter.tick(dt, self.season, input, &mut self.field);
+        let mut ordinary_input = input;
+        if self.easter.active().is_some() {
+            ordinary_input.pet = None;
+            self.pending_request = None;
+            self.request_left = 0.0;
+        }
+        if self.cleaner_reaction && egg_request.is_none() {
             self.cleaner_reaction = false;
             if let Some(pet) = input.pet.filter(|pet| pet.available && pet.grounded) {
                 return Some(PetRequest::at(pet.x, floor, PetAction::Sad));
             }
         }
         let request = match self.season {
-            Season::Winter => self.winter.tick(dt, &mut self.field, input),
-            Season::Spring => self.spring.tick(dt, &mut self.field, input),
-            Season::Summer => self.summer.tick(dt, &mut self.field, input),
-            Season::Autumn => self.autumn.tick(dt, &mut self.field, input),
+            Season::Winter => {
+                self.winter
+                    .tick(dt, &mut self.field, ordinary_input)
+                    .map(|mut request| {
+                        request.y = floor - self.field.height_at(request.x);
+                        request
+                    })
+            }
+            Season::Spring => self.spring.tick(dt, &mut self.field, ordinary_input),
+            Season::Summer => self.summer.tick(dt, &mut self.field, ordinary_input),
+            Season::Autumn => self.autumn.tick(dt, &mut self.field, ordinary_input),
             Season::Off => None,
         };
+        let encounter = if !self.cleaner_managed {
+            let cleaner = match self.season {
+                Season::Winter => &mut self.winter.cleaner,
+                Season::Spring => &mut self.spring.cleaner,
+                Season::Summer => &mut self.summer.cleaner,
+                Season::Autumn => &mut self.autumn.cleaner,
+                Season::Off => unreachable!(),
+            };
+            let x = cleaner.x;
+            self.easter.encounter(
+                self.season,
+                self.last_pet,
+                self.field.width,
+                self.field.floor,
+                cleaner,
+                x,
+            )
+        } else {
+            None
+        };
+        if let Some(request) = encounter.or(egg_request) {
+            return Some(request);
+        }
         if let Some(request) = request {
             if request.action == PetAction::Gather {
                 self.pending_request = Some(request);
@@ -998,6 +1170,24 @@ impl Scene {
             None
         }
     }
+    /// Hidden/fullscreen screens cannot retain an old handle on the pet.
+    pub fn cancel_easter(&mut self) {
+        self.easter.cancel(&mut self.field);
+        self.last_pet = None;
+    }
+
+    /// The native host calls this after its single desktop cleaner has swept.
+    pub fn cleaner_encounter(&mut self, cleaner: &mut Cleaner, local_x: f32) -> Option<PetRequest> {
+        self.easter.encounter(
+            self.season,
+            self.last_pet,
+            self.field.width,
+            self.field.floor,
+            cleaner,
+            local_x,
+        )
+    }
+
     fn scatter_ground(&mut self, x: f32, y: f32, material: f32, vx: f32, vy: f32) {
         let count = 3.min(192_usize.saturating_sub(self.grains.len()));
         if count == 0 {
@@ -1073,8 +1263,22 @@ impl Scene {
         }
         for grain in &self.grains {
             if winter {
-                let half_height = snow_mound_height(0.0, grain.material) * 0.5;
-                draw_snow_mound(&mut canvas, grain.x, grain.y + half_height, grain.material);
+                material::draw_loose_material(
+                    canvas.pixels,
+                    canvas.stride,
+                    &crate::seasons::Particle {
+                        x: grain.x,
+                        y: grain.y,
+                        vx: grain.vx,
+                        vy: grain.vy,
+                        size: 4.0,
+                        angle: grain.angle,
+                        spin: 0.0,
+                        phase: grain.angle,
+                        kind: crate::seasons::ParticleKind::Snowflake,
+                    },
+                    grain.material,
+                );
             } else {
                 canvas.leaf(
                     grain.x,
@@ -1096,6 +1300,7 @@ impl Scene {
             Season::Autumn => self.autumn.draw(&mut canvas),
             Season::Off => (),
         }
+        self.easter.draw(&mut canvas);
     }
     pub fn open_gift(&mut self, x: f32, floor: f32) {
         self.winter.open_gift(x, floor);
@@ -1182,7 +1387,7 @@ mod tests {
     }
 
     #[test]
-    fn snow_grows_freely_while_other_seasons_keep_compact_coatings() {
+    fn all_seasons_grow_without_height_caps_or_lost_overflow() {
         for season in [
             Season::Winter,
             Season::Spring,
@@ -1192,14 +1397,12 @@ mod tests {
             let mut scene = Scene::new(1);
             scene.set_season(season);
             scene.field.resize(600.0, 500.0);
-            scene.field.deposit(300.0, 5000.0);
-            assert!((scene.field.total() - 5000.0).abs() < 0.05, "{season:?}");
+            scene.field.deposit(300.0, 50_000.0);
+            assert!((scene.field.total() - 50_000.0).abs() < 0.1, "{season:?}");
             let maximum = scene.field.cells().iter().copied().fold(0.0_f32, f32::max);
-            if season == Season::Winter {
-                assert!(maximum > 64.0);
-            } else {
-                assert!(maximum <= 64.0, "{season:?}: {maximum}");
-            }
+            assert!(maximum > 64.0, "{season:?}: {maximum}");
+            scene.field.relax_snow(0.02);
+            assert!((scene.field.total() - 50_000.0).abs() < 0.1, "{season:?}");
         }
     }
 
@@ -1299,13 +1502,8 @@ mod tests {
         assert!((scene.field.total() - total).abs() < 0.001);
     }
     #[test]
-    fn paws_compress_the_whole_footprint_and_kick_material_in_every_season() {
-        for season in [
-            Season::Winter,
-            Season::Autumn,
-            Season::Spring,
-            Season::Summer,
-        ] {
+    fn paws_kick_dry_material_in_the_warm_seasons() {
+        for season in [Season::Autumn, Season::Spring, Season::Summer] {
             let mut scene = Scene::new(55);
             scene.set_season(season);
             scene.set_cleaner_managed(true);
@@ -1323,6 +1521,7 @@ mod tests {
                 facing: 1,
                 available: false,
                 grounded: true,
+                on_ledge: false,
             };
             for _ in 0..8 {
                 scene.tick(
@@ -1354,6 +1553,73 @@ mod tests {
             assert!(scene.grains.len() <= 192);
         }
     }
+    #[test]
+    fn standing_pet_only_dents_snow_slightly_without_digging_to_the_floor() {
+        let mut scene = Scene::new(72);
+        scene.set_season(Season::Winter);
+        scene.set_cleaner_managed(true);
+        scene.field.resize(800.0, 560.0);
+        for x in (0..800).step_by(6) {
+            scene.field.deposit(x as f32, 28.0);
+        }
+        let total = scene.field.total();
+        let initial = scene.field.height_at(400.0);
+        let mut pet = Pet {
+            x: 400.0,
+            y: 560.0 - initial,
+            width: 64.0,
+            height: 64.0,
+            facing: 1,
+            available: false,
+            grounded: true,
+            on_ledge: false,
+        };
+        scene.tick(
+            0.02,
+            Input {
+                pet: Some(pet),
+                ..input(None)
+            },
+        );
+        let pressed = scene.field.height_at(400.0);
+        assert!(pressed < initial && pressed > initial * 0.88);
+        for _ in 0..600 {
+            pet.y = 560.0 - scene.field.height_at(pet.x);
+            scene.tick(
+                0.02,
+                Input {
+                    pet: Some(pet),
+                    ..input(None)
+                },
+            );
+        }
+        assert!(scene.field.height_at(400.0) > initial * 0.88);
+        assert!((scene.field.total() - total).abs() < 0.03);
+        assert!(scene.grains.is_empty());
+    }
+
+    #[test]
+    fn pressing_snow_keeps_mass_and_profiles_use_desktop_offsets() {
+        let mut field = Field::default();
+        field.resize(600.0, 500.0);
+        field.deposit(300.0, 2000.0);
+        let total = field.total();
+        let before = field.height_at(300.0);
+        let snapshot = field.profile(-900.0, 740.0).unwrap();
+        assert_eq!(snapshot.depth_at(-600.0), Some(before));
+        assert_eq!(snapshot.surface_at(-600.0), Some(740.0 - before));
+        assert_eq!(snapshot.depth_at(10.0), None);
+        assert!(field.press(300.0, 40.0, 0.08) > 0.0);
+        assert!(field.height_at(300.0) < before);
+        assert!(field.height_at(300.0) > before * 0.9);
+        assert!((field.total() - total).abs() < 0.005);
+        assert_eq!(snapshot.depth_at(-600.0), Some(before));
+        assert_eq!(field.press(f32::NAN, 40.0, 0.08), 0.0);
+        field.press(0.0, 25.0, 0.08);
+        field.press(599.0, 25.0, 0.08);
+        assert!((field.total() - total).abs() < 0.005);
+    }
+
     #[test]
     fn a_fast_cursor_crossing_a_pile_lifts_it_between_sample_endpoints() {
         let mut scene = Scene::new(56);
@@ -1401,13 +1667,29 @@ mod tests {
     #[test]
     fn growing_snow_mound_stays_in_contact_with_the_blade_and_floor() {
         let mut cleaner = Cleaner::new(0.0);
-        for radius in [2.0_f32, 10.0, 25.0, 60.0, 100.0, 130.0] {
+        for radius in [2.0_f32, 10.0, 25.0, 60.0, 100.0, 130.0, 260.0, 800.0] {
             cleaner.material = radius * radius * std::f32::consts::PI / 6.0;
             let center = (cleaner.mound_center_offset(), -cleaner.mound_radius());
             let distance = segment_distance(center, (29.0, -28.0), (49.0, -2.0));
             assert!((distance - radius).abs() < 0.01, "radius={radius}");
         }
     }
+    #[test]
+    fn large_discs_clip_to_the_viewport_without_a_radius_limit() {
+        let mut pixels = vec![0; 128 * 96];
+        let mut canvas = Canvas {
+            pixels: &mut pixels,
+            stride: 128,
+        };
+        canvas.detail_disc(64.0, 48.0, 500.0, 0xffabcdef);
+        assert!(canvas.pixels.iter().all(|&pixel| pixel == 0xffabcdef));
+        canvas.pixels.fill(0);
+        canvas.disc(64.0, 48.0, 500.0, 0xfffedcba);
+        assert!(canvas.pixels.iter().all(|&pixel| pixel == 0xfffedcba));
+        canvas.detail_disc(0.0, 0.0, f32::MAX, 0xffffffff);
+        assert!(canvas.pixels.iter().all(|&pixel| pixel == 0xffffffff));
+    }
+
     #[test]
     fn externally_managed_scenes_never_spawn_a_local_vehicle() {
         let mut scene = Scene::new(57);

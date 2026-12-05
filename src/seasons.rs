@@ -102,7 +102,7 @@ pub struct LandingSurface {
 /// Persistent seasonal material on a visible window edge.
 ///
 /// `amount` uses the same units as Field: six square pixels per unit.
-/// `blocks` is a legacy bounded decorative hint, never the snow volume or height.
+/// `blocks` is a legacy bounded decorative hint, never the material volume or height.
 /// Leaves, petals and fluff also settle.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WindowSnow {
@@ -150,6 +150,8 @@ pub struct Weather {
     elapsed: f32,
     wind_phase: f32,
     particles: Vec<Particle>,
+    /// Per-particle pauses keep spring/summer precipitation intermittent.
+    waits: Vec<f32>,
     landings: Vec<f32>,
     landing_amounts: Vec<MaterialLanding>,
     window_snow: Vec<WindowSnow>,
@@ -177,6 +179,7 @@ impl Weather {
             elapsed: 0.0,
             wind_phase: 0.0,
             particles: Vec::new(),
+            waits: Vec::new(),
             landings: Vec::new(),
             landing_amounts: Vec::new(),
             window_snow: Vec::with_capacity(MAX_WINDOW_MATERIAL),
@@ -202,6 +205,7 @@ impl Weather {
         self.elapsed = 0.0;
         self.wind_phase = 0.0;
         self.particles.clear();
+        self.waits.clear();
         self.landings.clear();
         self.landing_amounts.clear();
         self.window_snow.clear();
@@ -418,17 +422,12 @@ impl Weather {
             let speed = vx.hypot(vy);
             for index in (0..self.window_snow.len()).rev() {
                 let pile = self.window_snow[index];
-                let height = if pile.kind == ParticleKind::Snowflake {
-                    self.window_snow
-                        .iter()
-                        .filter(|other| other.kind == ParticleKind::Snowflake && other.y == pile.y)
-                        .map(|other| {
-                            crate::seasonal::snow_mound_height(pile.x - other.x, other.amount)
-                        })
-                        .sum()
-                } else {
-                    pile_height(pile)
-                };
+                let height = self
+                    .window_snow
+                    .iter()
+                    .filter(|other| other.y == pile.y)
+                    .map(|other| crate::seasonal::snow_mound_height(pile.x - other.x, other.amount))
+                    .sum::<f32>();
                 let center_y = pile.y - height * 0.5;
                 let distance =
                     segment_distance(pile.x, center_y, from.0, from.1, pointer.x, pointer.y);
@@ -523,6 +522,30 @@ impl Weather {
         height: u32,
         surfaces: &[LandingSurface],
     ) {
+        self.tick_with_ground(dt, width, height, surfaces, None);
+    }
+
+    /// Land on the real top of the local ground coating and window material.
+    /// `height` remains the bare floor; `field` supplies local material depth.
+    pub fn tick_with_field(
+        &mut self,
+        dt: f32,
+        width: u32,
+        height: u32,
+        surfaces: &[LandingSurface],
+        field: &crate::seasonal::Field,
+    ) {
+        self.tick_with_ground(dt, width, height, surfaces, Some(field));
+    }
+
+    fn tick_with_ground(
+        &mut self,
+        dt: f32,
+        width: u32,
+        height: u32,
+        surfaces: &[LandingSurface],
+        ground: Option<&crate::seasonal::Field>,
+    ) {
         self.landings.clear();
         self.landing_amounts.clear();
         if width == 0
@@ -534,6 +557,7 @@ impl Weather {
             self.width = 0;
             self.height = 0;
             self.particles.clear();
+            self.waits.clear();
             self.window_snow.clear();
             self.supports.clear();
             self.debris.clear();
@@ -546,6 +570,7 @@ impl Weather {
         self.height = height;
         if self.season == Season::Off {
             self.particles.clear();
+            self.waits.clear();
             self.window_snow.clear();
             self.supports.clear();
             self.debris.clear();
@@ -568,11 +593,19 @@ impl Weather {
         let width = width as f32;
         let height = height as f32;
         self.release_unsupported(surfaces, dt);
-        self.advance_debris(dt, width, height, wind, surfaces);
+        self.advance_debris(dt, width, height, wind, surfaces, ground);
+        let profile =
+            CollisionProfile::new(height, ground, surfaces, &self.window_snow, &self.supports);
         let mut rng = self.rng;
 
         let mut window_landings = Vec::with_capacity(self.particles.len());
-        for particle in &mut self.particles {
+        // Unit callers may replace the population directly; keep pauses aligned.
+        self.waits.resize(self.particles.len(), 0.0);
+        for (particle, wait) in self.particles.iter_mut().zip(&mut self.waits) {
+            if *wait > 0.0 {
+                *wait = (*wait - dt).max(0.0);
+                continue;
+            }
             let gust = (self.elapsed * 0.47 + particle.phase).sin();
             let sway = match particle.kind {
                 ParticleKind::Snowflake => 8.0,
@@ -602,31 +635,39 @@ impl Weather {
             particle.angle = wrap_angle(particle.angle + particle.spin * dt);
             particle.phase = wrap_angle(particle.phase + dt * (0.9 + particle.spin.abs() * 0.2));
 
-            let window_landing = crossed_surface(
-                previous_x, previous_y, particle.x, particle.y, height, surfaces, None,
+            let landing = profile.first_hit(
+                (previous_x, previous_y),
+                (particle.x, particle.y),
+                particle.size,
+                None,
             );
-            if let Some((surface, x)) = window_landing {
-                window_landings.push((surface, x, *particle));
+            if let Some(hit) = landing {
+                if let Some(surface) = hit.surface {
+                    window_landings.push((surface, hit.x, *particle));
+                } else {
+                    let x = hit.x.clamp(0.0, width);
+                    self.landings.push(x);
+                    self.landing_amounts.push(MaterialLanding {
+                        x,
+                        amount: precipitation_amount(self.season),
+                        kind: particle.kind,
+                    });
+                }
             }
             let margin = particle.size + 8.0;
-            let landed_on_floor = particle.y >= height - particle.size;
-            if landed_on_floor && window_landing.is_none() {
-                let x = particle.x.clamp(0.0, width);
-                self.landings.push(x);
-                self.landing_amounts.push(MaterialLanding {
-                    x,
-                    amount: precipitation_amount(self.season),
-                    kind: particle.kind,
-                });
-            }
-            if landed_on_floor
-                || window_landing.is_some()
-                || particle.x < -margin
-                || particle.x > width + margin
-            {
+            if landing.is_some() || particle.x < -margin || particle.x > width + margin {
                 particle.x = random_range(&mut rng, 0.0, width.max(1.0));
-                particle.y = -random_range(&mut rng, 2.0, (height * 0.28).max(3.0));
+                let ceiling = profile.spawn_ceiling_at(particle.x);
+                particle.y = ceiling - random_range(&mut rng, 2.0, (height * 0.28).max(3.0));
+                if ceiling < 0.0 {
+                    particle.y -= particle.size;
+                }
                 particle.phase = random_range(&mut rng, 0.0, std::f32::consts::TAU);
+                *wait = recycle_wait(&mut rng, self.season, particle.kind);
+                if *wait > 0.0 {
+                    // The complete pixel sprite must remain above the viewport.
+                    particle.y = particle.y.min(-particle.size * 2.0 - 8.0);
+                }
             }
         }
         self.rng = rng;
@@ -713,33 +754,23 @@ impl Weather {
             })
         {
             let pile = &mut self.window_snow[index];
-            let accepted = if kind == ParticleKind::Snowflake {
-                amount
-            } else {
-                amount.min((precipitation_amount(self.season) * 16.0 - pile.amount).max(0.0))
-            };
-            pile.amount += accepted;
+            pile.amount += amount;
             pile.blocks = material_blocks(pile.amount, self.season);
-            amount - accepted
+            0.0
         } else if self.window_snow.len() < MAX_WINDOW_MATERIAL {
-            let accepted = if kind == ParticleKind::Snowflake {
-                amount
-            } else {
-                amount.min(precipitation_amount(self.season) * 16.0)
-            };
             self.window_snow.push(WindowSnow {
                 x,
                 y: surface.y,
-                blocks: material_blocks(accepted, self.season),
+                blocks: material_blocks(amount, self.season),
                 kind,
-                amount: accepted,
+                amount,
             });
             self.supports.push(Support {
                 key: surface.key,
                 host_left: surface.host_left,
                 host_top: surface.host_top,
             });
-            amount - accepted
+            0.0
         } else {
             // Full ledges are permeable: overflow remains physical debris,
             // rather than disappearing or turning into fresh full-size flakes.
@@ -754,22 +785,12 @@ impl Weather {
         if take <= 0.0 {
             return;
         }
-        let phase = random_range(&mut self.rng, 0.0, std::f32::consts::TAU);
-        let particle = Particle {
-            x: pile.x,
-            y: pile.y - pile_height(pile) * 0.5,
-            vx: vx.clamp(-300.0, 300.0),
-            vy: vy.clamp(-240.0, 260.0),
-            size: if pile.kind == ParticleKind::Snowflake {
-                4.0
-            } else {
-                6.0
-            },
-            angle: phase,
-            spin: phase.cos() * 2.0,
-            phase,
-            kind: pile.kind,
-        };
+        // Detach a cloud of independently moving grains rather than one mound.
+        // Stratified positions cover the old footprint without losing tiny takes.
+        let count = (take / 3.0).ceil().clamp(2.0, 32.0) as usize;
+        let radius = (pile_height(pile) / 0.55).max(3.0);
+        let share = take / count as f32;
+        let mut unassigned = take;
         let remaining = pile.amount - take;
         if remaining <= 0.0 {
             self.window_snow.swap_remove(index);
@@ -778,12 +799,46 @@ impl Weather {
             self.window_snow[index].amount = remaining;
             self.window_snow[index].blocks = material_blocks(remaining, self.season);
         }
-        self.push_debris(MaterialDebris {
-            particle,
-            amount: take,
-            ignore_key: Some(support.key),
-            ignore_for: if moved_host { f32::INFINITY } else { 0.16 },
-        });
+        for slot in 0..count {
+            let fraction = (slot as f32 + random_range(&mut self.rng, 0.15, 0.85)) / count as f32;
+            let offset = (fraction * 2.0 - 1.0) * radius * 0.85;
+            let local_height = crate::seasonal::snow_mound_height(offset, pile.amount);
+            let x = pile.x + offset;
+            let y = pile.y - local_height * random_range(&mut self.rng, 0.2, 0.8);
+            let phase = random_range(&mut self.rng, 0.0, std::f32::consts::TAU);
+            let particle = Particle {
+                x,
+                y,
+                vx: (vx.clamp(-300.0, 300.0)
+                    + offset / radius * 18.0
+                    + random_range(&mut self.rng, -18.0, 18.0))
+                .clamp(-300.0, 300.0),
+                vy: (vy.clamp(-240.0, 260.0) + random_range(&mut self.rng, -8.0, 16.0))
+                    .clamp(-240.0, 260.0),
+                size: if pile.kind == ParticleKind::Snowflake {
+                    random_range(&mut self.rng, 2.0, 4.0)
+                } else {
+                    random_range(&mut self.rng, 4.0, 7.0)
+                },
+                angle: phase,
+                spin: random_range(&mut self.rng, -2.0, 2.0),
+                phase,
+                kind: pile.kind,
+            };
+            // The last fragment receives the floating-point remainder exactly.
+            let amount = if slot + 1 == count {
+                unassigned
+            } else {
+                share.min(unassigned)
+            };
+            unassigned -= amount;
+            self.push_debris(MaterialDebris {
+                particle,
+                amount,
+                ignore_key: Some(support.key),
+                ignore_for: if moved_host { f32::INFINITY } else { 0.16 },
+            });
+        }
     }
 
     fn push_debris(&mut self, debris: MaterialDebris) {
@@ -836,7 +891,11 @@ impl Weather {
         height: f32,
         wind: f32,
         surfaces: &[LandingSurface],
+        ground: Option<&crate::seasonal::Field>,
     ) {
+        // A snapshot bounds collision work independently of material height.
+        let profile =
+            CollisionProfile::new(height, ground, surfaces, &self.window_snow, &self.supports);
         // Move the existing pool aside so collision overflow can safely return
         // to the bounded destination without invalidating the traversal.
         let mut pending = std::mem::take(&mut self.debris);
@@ -874,24 +933,26 @@ impl Weather {
             } else {
                 None
             };
-            let collision =
-                crossed_surface(previous_x, previous_y, p.x, p.y, height, surfaces, ignored);
-            if let Some((surface, x)) = collision {
-                let remaining = self.deposit_window_material(x, surface, p.kind, debris.amount);
-                if remaining > 0.0 {
-                    debris.amount = remaining;
-                    debris.particle.x = x;
-                    debris.particle.y = surface.y + 0.5;
-                    debris.ignore_key = Some(surface.key);
-                    debris.ignore_for = f32::INFINITY;
-                    self.push_debris(debris);
+            let collision = profile.first_hit((previous_x, previous_y), (p.x, p.y), 0.0, ignored);
+            if let Some(hit) = collision {
+                if let Some(surface) = hit.surface {
+                    let remaining =
+                        self.deposit_window_material(hit.x, surface, p.kind, debris.amount);
+                    if remaining > 0.0 {
+                        debris.amount = remaining;
+                        debris.particle.x = hit.x;
+                        debris.particle.y = surface.y + 0.5;
+                        debris.ignore_key = Some(surface.key);
+                        debris.ignore_for = f32::INFINITY;
+                        self.push_debris(debris);
+                    }
+                } else {
+                    self.landing_amounts.push(MaterialLanding {
+                        x: hit.x.clamp(0.0, width),
+                        amount: debris.amount,
+                        kind: p.kind,
+                    });
                 }
-            } else if p.y >= height {
-                self.landing_amounts.push(MaterialLanding {
-                    x: p.x.clamp(0.0, width),
-                    amount: debris.amount,
-                    kind: p.kind,
-                });
             } else {
                 self.push_debris(debris);
             }
@@ -909,6 +970,7 @@ impl Weather {
 
     fn populate(&mut self) {
         self.particles.clear();
+        self.waits.clear();
         if self.season == Season::Off || !self.valid_dimensions() {
             return;
         }
@@ -916,14 +978,15 @@ impl Weather {
         let area = self.width as f64 * self.height as f64;
         let base = (area / PARTICLES_PER_AREA).round() as usize;
         let count = match self.season {
-            Season::Spring => ((base as f32 * 0.10).round() as usize).clamp(2, 8),
-            Season::Summer => ((base as f32 * 0.55).round() as usize).clamp(7, 48),
+            Season::Spring => ((base as f32 * 0.06).round() as usize).clamp(2, 4),
+            Season::Summer => ((base as f32 * 0.18).round() as usize).clamp(2, 14),
             Season::Winter => {
                 ((base as f32 * 1.8).round() as usize).clamp(MIN_PARTICLES, MAX_PARTICLES)
             }
             _ => base.clamp(MIN_PARTICLES, MAX_PARTICLES),
         };
         self.particles.reserve(count);
+        self.waits.resize(count, 0.0);
         let mut rng = self.rng;
         for index in 0..count {
             let kind = self.choose_kind(index);
@@ -1030,11 +1093,7 @@ fn material_blocks(amount: f32, season: Season) -> u8 {
 }
 
 fn pile_height(pile: WindowSnow) -> f32 {
-    if pile.kind == ParticleKind::Snowflake {
-        crate::seasonal::snow_mound_height(0.0, pile.amount)
-    } else {
-        ((pile.blocks as f32 / 4.0).ceil() * 4.0).clamp(4.0, 16.0)
-    }
+    crate::seasonal::snow_mound_height(0.0, pile.amount)
 }
 
 fn valid_surface(surface: &LandingSurface) -> bool {
@@ -1051,35 +1110,200 @@ fn valid_surface(surface: &LandingSurface) -> bool {
         && surface.y >= 0.0
 }
 
-/// The first descending collision along the complete swept path. A later,
-/// wider lower ledge cannot steal a hit from the first crossed upper ledge.
-fn crossed_surface(
-    previous_x: f32,
-    previous_y: f32,
+/// One collision retains the original support; `y` is only its physical crest.
+#[derive(Clone, Copy, Debug)]
+struct LandingHit {
+    t: f32,
     x: f32,
     y: f32,
-    floor: f32,
-    surfaces: &[LandingSurface],
-    ignored_key: Option<usize>,
-) -> Option<(LandingSurface, f32)> {
-    if y <= previous_y || ![previous_x, previous_y, x, y].iter().all(|v| v.is_finite()) {
-        return None;
+    surface: Option<LandingSurface>,
+}
+
+struct CollisionLedge {
+    surface: LandingSurface,
+    piles: Vec<WindowSnow>,
+    maximum_height: f32,
+}
+
+impl CollisionLedge {
+    fn top_at(&self, x: f32) -> f32 {
+        self.surface.y
+            - self
+                .piles
+                .iter()
+                .map(|pile| crate::seasonal::snow_mound_height(x - pile.x, pile.amount))
+                .sum::<f32>()
     }
-    surfaces
-        .iter()
-        .filter(|surface| {
-            valid_surface(surface)
-                && Some(surface.key) != ignored_key
-                && surface.y < floor
-                && surface.y >= previous_y
-                && surface.y <= y
+}
+
+/// A bounded snapshot: sampling depends on path length, never on pile height.
+struct CollisionProfile<'a> {
+    floor: f32,
+    ground: Option<&'a crate::seasonal::Field>,
+    ledges: Vec<CollisionLedge>,
+}
+
+impl<'a> CollisionProfile<'a> {
+    fn new(
+        floor: f32,
+        ground: Option<&'a crate::seasonal::Field>,
+        surfaces: &[LandingSurface],
+        piles: &[WindowSnow],
+        supports: &[Support],
+    ) -> Self {
+        let ledges = surfaces
+            .iter()
+            .copied()
+            .filter(|surface| valid_surface(surface) && surface.y < floor)
+            .map(|surface| {
+                let piles: Vec<_> = piles
+                    .iter()
+                    .zip(supports)
+                    .filter(|(pile, support)| {
+                        support.key == surface.key
+                            && (support.host_left - surface.host_left).abs() <= ORIGIN_EPSILON
+                            && (support.host_top - surface.host_top).abs() <= ORIGIN_EPSILON
+                            && (pile.y - surface.y).abs() <= ORIGIN_EPSILON
+                    })
+                    .map(|(pile, _)| *pile)
+                    .collect();
+                let maximum_height = piles.iter().copied().map(pile_height).sum();
+                CollisionLedge {
+                    surface,
+                    piles,
+                    maximum_height,
+                }
+            })
+            .collect();
+        Self {
+            floor,
+            ground,
+            ledges,
+        }
+    }
+
+    fn ground_top_at(&self, x: f32) -> f32 {
+        let depth = self
+            .ground
+            .map_or(0.0, |field| field.height_at(x.clamp(0.0, field.width)));
+        self.floor - depth
+    }
+
+    fn spawn_ceiling_at(&self, x: f32) -> f32 {
+        self.ledges
+            .iter()
+            .filter(|ledge| x >= ledge.surface.left && x <= ledge.surface.right)
+            .map(|ledge| ledge.top_at(x))
+            .fold(self.ground_top_at(x).min(0.0), f32::min)
+    }
+
+    /// Compare times along the complete path, so a buried window cannot steal
+    /// snow which first reached the higher ground coating or another ledge.
+    fn first_hit(
+        &self,
+        from: (f32, f32),
+        to: (f32, f32),
+        ground_clearance: f32,
+        ignored_key: Option<usize>,
+    ) -> Option<LandingHit> {
+        if to.1 < from.1 || ![from.0, from.1, to.0, to.1].iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let dx = to.0 - from.0;
+        let dy = to.1 - from.1;
+        let mut first = swept_height_hit(from, to, (0.0, 1.0), |x| {
+            self.ground_top_at(x) - ground_clearance
         })
-        .filter_map(|surface| {
-            let t = (surface.y - previous_y) / (y - previous_y);
-            let at_x = previous_x + (x - previous_x) * t;
-            (at_x >= surface.left && at_x <= surface.right).then_some((*surface, at_x))
-        })
-        .min_by(|(a, _), (b, _)| a.y.total_cmp(&b.y).then(a.key.cmp(&b.key)))
+        .map(|t| {
+            let x = from.0 + dx * t;
+            LandingHit {
+                t,
+                x,
+                y: self.ground_top_at(x),
+                surface: None,
+            }
+        });
+        for ledge in &self.ledges {
+            let surface = ledge.surface;
+            if Some(surface.key) == ignored_key
+                || from.1 > surface.y
+                || to.1 < surface.y - ledge.maximum_height
+            {
+                continue;
+            }
+            let interval = if dx.abs() <= f32::EPSILON {
+                if from.0 < surface.left || from.0 > surface.right {
+                    continue;
+                }
+                (0.0, 1.0)
+            } else {
+                let left = (surface.left - from.0) / dx;
+                let right = (surface.right - from.0) / dx;
+                let enter = left.min(right).max(0.0);
+                let exit = left.max(right).min(1.0);
+                if enter > exit || from.1 + dy * enter > surface.y {
+                    continue;
+                }
+                (enter, exit)
+            };
+            let Some(t) = swept_height_hit(from, to, interval, |x| ledge.top_at(x)) else {
+                continue;
+            };
+            let x = from.0 + dx * t;
+            let hit = LandingHit {
+                t,
+                x,
+                y: ledge.top_at(x),
+                surface: Some(surface),
+            };
+            if first.is_none_or(|old| {
+                hit.t
+                    .total_cmp(&old.t)
+                    .then(hit.y.total_cmp(&old.y))
+                    .is_lt()
+            }) {
+                first = Some(hit);
+            }
+        }
+        first
+    }
+}
+
+/// Horizontal sampling also catches a slope which the endpoint has passed.
+/// Normal clamped velocities need at most 18 samples; hostile paths stay bounded.
+fn swept_height_hit(
+    from: (f32, f32),
+    to: (f32, f32),
+    interval: (f32, f32),
+    top_at: impl Fn(f32) -> f32,
+) -> Option<f32> {
+    let dx = to.0 - from.0;
+    let dy = to.1 - from.1;
+    let signed_distance = |t: f32| from.1 + dy * t - top_at(from.0 + dx * t);
+    let (start, end) = interval;
+    if signed_distance(start) >= 0.0 {
+        return Some(start);
+    }
+    let samples = ((dx.abs() * (end - start)).ceil() as usize).clamp(1, 64);
+    let mut previous = start;
+    for step in 1..=samples {
+        let current = start + (end - start) * step as f32 / samples as f32;
+        if signed_distance(current) >= 0.0 {
+            let mut low = previous;
+            let mut high = current;
+            for _ in 0..12 {
+                let middle = (low + high) * 0.5;
+                if signed_distance(middle) >= 0.0 {
+                    high = middle;
+                } else {
+                    low = middle;
+                }
+            }
+            return Some(high);
+        }
+        previous = current;
+    }
+    None
 }
 
 fn segment_distance(x: f32, y: f32, from_x: f32, from_y: f32, to_x: f32, to_y: f32) -> f32 {
@@ -1124,6 +1348,18 @@ fn debris_profile(kind: ParticleKind) -> (f32, f32, f32, f32, f32) {
         ParticleKind::Petal => (75.0, 1.6, 48.0, 3.0, 70.0),
         ParticleKind::Fluff => (32.0, 1.9, 30.0, 2.1, 38.0),
     }
+}
+
+/// A pause is sampled only for the warm seasons, preserving winter/autumn RNG.
+fn recycle_wait(rng: &mut u64, season: Season, kind: ParticleKind) -> f32 {
+    let (low, high) = match (season, kind) {
+        (Season::Spring, ParticleKind::SpringLeaf) => (18.0, 32.0),
+        (Season::Summer, ParticleKind::SummerLeaf) => (12.0, 24.0),
+        (Season::Spring, ParticleKind::Petal) => (8.0, 16.0),
+        (Season::Summer, ParticleKind::Fluff) => (8.0, 18.0),
+        _ => return 0.0,
+    };
+    random_range(rng, low, high)
 }
 
 fn random_range(rng: &mut u64, low: f32, high: f32) -> f32 {
@@ -1229,6 +1465,151 @@ mod tests {
     }
 
     #[test]
+    fn warm_seasons_are_sparse_at_small_standard_and_large_screen_sizes() {
+        for (width, height, spring, summer, autumn, winter) in [
+            (640, 480, 2, 2, 12, 12),
+            (1280, 720, 2, 2, 13, 23),
+            (1920, 1080, 2, 5, 29, 52),
+            (2560, 1440, 3, 9, 51, 92),
+            (3840, 2160, 4, 14, 96, 96),
+            (7000, 4000, 4, 14, 96, 96),
+        ] {
+            for (season, expected) in [
+                (Season::Spring, spring),
+                (Season::Summer, summer),
+                (Season::Autumn, autumn),
+                (Season::Winter, winter),
+            ] {
+                let mut weather = Weather::new(17);
+                weather.set_season(season);
+                weather.tick(0.0, width, height);
+                assert_eq!(
+                    weather.particles().len(),
+                    expected,
+                    "{season:?} {width}x{height}"
+                );
+                assert_eq!(weather.waits.len(), expected);
+                assert!(weather.waits.iter().all(|&wait| wait == 0.0));
+            }
+        }
+    }
+
+    #[test]
+    fn warm_particles_pause_above_the_viewport_after_each_landing() {
+        for (season, kind, minimum, maximum) in [
+            (Season::Spring, ParticleKind::SpringLeaf, 18.0, 32.0),
+            (Season::Summer, ParticleKind::SummerLeaf, 12.0, 24.0),
+            (Season::Spring, ParticleKind::Petal, 8.0, 16.0),
+            (Season::Summer, ParticleKind::Fluff, 8.0, 18.0),
+        ] {
+            let mut weather = Weather::new(47);
+            weather.set_season(season);
+            weather.tick(0.0, 300, 240);
+            weather.particles.truncate(1);
+            let particle = &mut weather.particles[0];
+            particle.kind = kind;
+            particle.x = 150.0;
+            particle.y = 239.0;
+            particle.vx = 0.0;
+            weather.tick(0.02, 300, 240);
+            assert_eq!(weather.landings().len(), 1, "{kind:?}");
+            assert_eq!(
+                weather.landing_amounts()[0].amount,
+                precipitation_amount(season)
+            );
+            assert!((minimum..=maximum).contains(&weather.waits[0]), "{kind:?}");
+            let hidden = weather.particles()[0];
+            assert!(hidden.y <= -hidden.size * 2.0 - 8.0);
+            let sampled_wait = weather.waits[0];
+            for _ in 0..100 {
+                weather.tick(0.02, 300, 240);
+                assert_eq!(weather.particles()[0], hidden);
+                assert!(weather.landings().is_empty());
+                assert!(weather.landing_amounts().is_empty());
+            }
+            assert!((weather.waits[0] - (sampled_wait - 2.0)).abs() < 0.001);
+            weather.waits[0] = 0.02;
+            weather.tick(0.02, 300, 240);
+            assert_eq!(weather.particles()[0], hidden);
+            weather.tick(0.02, 300, 240);
+            assert!(weather.particles()[0].y > hidden.y, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn pauses_are_individual_and_reset_on_resize_season_off_and_invalid_screens() {
+        let mut weather = Weather::new(61);
+        weather.set_season(Season::Spring);
+        weather.tick(0.0, 300, 240);
+        weather.waits[0] = 10.0;
+        weather.particles[0].y = -30.0;
+        weather.particles[1].x = 150.0;
+        weather.particles[1].y = 50.0;
+        let hidden = weather.particles()[0];
+        let moving = weather.particles()[1];
+        weather.tick(0.02, 300, 240);
+        assert_eq!(weather.particles()[0], hidden);
+        assert!(weather.particles()[1].y > moving.y);
+        weather.tick(0.0, 400, 240);
+        assert!(weather.waits.iter().all(|&wait| wait == 0.0));
+        weather.waits.fill(9.0);
+        weather.set_season(Season::Summer);
+        assert!(weather.waits.iter().all(|&wait| wait == 0.0));
+        weather.waits.fill(9.0);
+        weather.tick(0.0, 0, 240);
+        assert!(weather.waits.is_empty());
+        assert!(weather.particles().is_empty());
+        weather.tick(0.0, 400, 240);
+        assert_eq!(weather.waits.len(), weather.particles().len());
+        assert!(weather.waits.iter().all(|&wait| wait == 0.0));
+        weather.set_season(Season::Off);
+        assert!(weather.waits.is_empty());
+        assert!(weather.particles().is_empty());
+    }
+
+    #[test]
+    fn winter_and_autumn_recycle_immediately_without_extra_random_draws() {
+        for season in [Season::Winter, Season::Autumn] {
+            let mut weather = Weather::new(73);
+            weather.set_season(season);
+            weather.tick(0.0, 300, 240);
+            weather.particles.truncate(1);
+            weather.particles[0].x = 150.0;
+            weather.particles[0].y = 239.0;
+            let mut expected_rng = weather.rng;
+            let expected_x = random_range(&mut expected_rng, 0.0, 300.0);
+            let expected_y = -random_range(&mut expected_rng, 2.0, 240.0 * 0.28);
+            let expected_phase = random_range(&mut expected_rng, 0.0, std::f32::consts::TAU);
+            weather.tick(0.0, 300, 240);
+            assert_eq!(weather.waits, [0.0]);
+            assert_eq!(weather.rng, expected_rng);
+            assert_eq!(weather.particles()[0].x, expected_x);
+            assert_eq!(weather.particles()[0].y, expected_y);
+            assert_eq!(weather.particles()[0].phase, expected_phase);
+        }
+    }
+
+    #[test]
+    fn warm_recycling_is_deterministic_and_remains_bounded() {
+        for season in [Season::Spring, Season::Summer] {
+            let mut first = Weather::new(83);
+            first.set_season(season);
+            let mut second = first.clone();
+            let mut paused = false;
+            for _ in 0..4000 {
+                first.tick(0.05, 640, 480);
+                second.tick(0.05, 640, 480);
+                paused |= first.waits.iter().any(|&wait| wait > 0.0);
+                assert_eq!(first.particles(), second.particles());
+                assert_eq!(first.waits, second.waits);
+                assert_eq!(first.landings(), second.landings());
+                assert_eq!(first.particles().len(), 2);
+            }
+            assert!(paused, "{season:?}");
+        }
+    }
+
+    #[test]
     fn time_step_is_clamped_and_invalid_time_cannot_poison_particles() {
         let mut large_step = Weather::new(99);
         let mut capped_step = Weather::new(99);
@@ -1270,7 +1651,7 @@ mod tests {
         let mut spring = Weather::new(3);
         spring.set_season(Season::Spring);
         spring.tick(0.02, 1920, 1080);
-        assert!(spring.particles().len() <= 6);
+        assert_eq!(spring.particles().len(), 2);
         let mut snow = Weather::new(3);
         snow.set_season(Season::Winter);
         snow.tick(0.0, 800, 600);
@@ -1322,9 +1703,11 @@ mod tests {
 
         weather.tick_with_surfaces(0.0, 200, 200, &[]);
         assert!(weather.window_snow().is_empty());
-        assert_eq!(weather.debris().len(), 1);
-        assert_eq!(weather.debris()[0].amount, 14.0);
-        assert!(weather.debris()[0].particle.vy > 0.0);
+        assert!((2..=32).contains(&weather.debris().len()));
+        assert!((mass(&weather) - 14.0).abs() < 0.001);
+        assert!(weather.debris().iter().all(|grain| {
+            grain.particle.kind == ParticleKind::Snowflake && grain.particle.vy > 0.0
+        }));
     }
 
     #[test]
@@ -1441,14 +1824,24 @@ mod tests {
                 let surfaces = if removed { Vec::new() } else { vec![moved] };
                 weather.tick_with_surfaces(0.0, 300, 240, &surfaces);
                 assert!(weather.window_snow().is_empty(), "{kind:?}");
-                assert_eq!(weather.debris().len(), 1);
-                let debris = weather.debris()[0];
-                assert_eq!(debris.particle.x, old_pile.x);
-                assert!((debris.particle.y - old_pile.y).abs() <= 8.0);
-                assert_eq!(debris.amount, amount);
-                assert!(debris.particle.vy > 0.0);
+                assert!((2..=32).contains(&weather.debris().len()));
+                assert!((mass(&weather) - amount).abs() < 0.001);
+                let radius = pile_height(old_pile) / 0.55;
+                assert!(weather.debris().iter().all(|debris| {
+                    let p = debris.particle;
+                    (p.x - old_pile.x).abs() <= radius
+                        && p.y <= old_pile.y
+                        && p.y >= old_pile.y - pile_height(old_pile)
+                        && p.kind == kind
+                        && p.vy > 0.0
+                        && debris.ignore_key == Some(old.key)
+                        && debris.ignore_for == f32::INFINITY
+                }));
                 if !removed {
-                    assert!(debris.particle.vx > 0.0);
+                    assert!(weather
+                        .debris()
+                        .iter()
+                        .all(|debris| debris.particle.vx > 0.0));
                 }
                 let mut ground = 0.0;
                 for _ in 0..2000 {
@@ -1520,7 +1913,12 @@ mod tests {
             }],
         );
         assert!(weather.window_snow().is_empty());
-        assert_eq!(weather.debris()[0].amount, 36.0);
+        assert!((mass(&weather) - 36.0).abs() < 0.001);
+        assert!(weather.debris().len() > 1);
+        assert!(weather
+            .debris()
+            .iter()
+            .all(|grain| grain.particle.kind == ParticleKind::AutumnLeaf));
     }
 
     #[test]
@@ -1541,13 +1939,14 @@ mod tests {
             for _ in 0..1000 {
                 weather.tick_with_surfaces(0.02, 300, 240, &[lowest, lower]);
                 assert!((mass(&weather) - 3.5).abs() < 0.001);
-                if !weather.window_snow().is_empty() {
+                if weather.debris().is_empty() {
                     break;
                 }
             }
-            assert_eq!(weather.window_snow().len(), 1, "{kind:?}");
-            assert_eq!(weather.window_snow()[0].y, lower.y);
-            assert_eq!(weather.window_snow()[0].amount, 3.5);
+            assert!(weather.debris().is_empty(), "{kind:?}");
+            assert!(!weather.window_snow().is_empty(), "{kind:?}");
+            assert!(weather.window_snow().iter().all(|pile| pile.y == lower.y));
+            assert!((mass(&weather) - 3.5).abs() < 0.001);
             let mut floor_amount = 0.0;
             for _ in 0..2000 {
                 weather.tick_with_surfaces(0.02, 300, 240, &[]);
@@ -1624,6 +2023,7 @@ mod tests {
                 facing: 1,
                 available: false,
                 grounded: true,
+                on_ledge: false,
             };
             weather.interact(None, Some(pet), 0.02);
             weather.interact(None, Some(Pet { x: 140.0, ..pet }), 0.02);
@@ -1645,6 +2045,391 @@ mod tests {
         }
     }
 
+    fn falling_weather(season: Season, kind: ParticleKind, x: f32, y: f32) -> Weather {
+        let mut weather = Weather::new(139);
+        weather.set_season(season);
+        weather.tick(0.0, 300, 240);
+        weather.particles.clear();
+        weather.waits.clear();
+        weather.particles.push(Particle {
+            x,
+            y,
+            vx: 0.0,
+            vy: 150.0,
+            size: 5.0,
+            angle: 0.0,
+            spin: 0.0,
+            phase: 0.0,
+            kind,
+        });
+        weather
+    }
+
+    #[test]
+    fn precipitation_lands_on_the_actual_field_top_for_every_seasonal_kind() {
+        let mut field = crate::seasonal::Field::default();
+        field.resize(300.0, 240.0);
+        field.deposit(87.0, 1200.0);
+        let original = field.total();
+        let top = 240.0 - field.height_at(87.0);
+        assert!(top < 220.0);
+        for (season, kind) in seasonal_kinds() {
+            let mut weather = falling_weather(season, kind, 87.0, top - 6.0);
+            weather.tick_with_field(0.05, 300, 240, &[], &field);
+            assert_eq!(weather.landings().len(), 1, "{kind:?}");
+            assert_eq!(weather.landing_amounts().len(), 1);
+            let landing = weather.landing_amounts()[0];
+            assert_eq!(landing.kind, kind);
+            assert_eq!(landing.amount, precipitation_amount(season));
+            assert!((landing.x - 87.0).abs() < 1.0);
+            assert!(weather.window_snow().is_empty());
+            assert!(weather.debris().is_empty());
+            assert_eq!(field.total(), original);
+        }
+    }
+
+    #[test]
+    fn detached_material_hits_the_field_top_once_without_changing_its_amount() {
+        let mut field = crate::seasonal::Field::default();
+        field.resize(300.0, 240.0);
+        field.deposit(87.0, 1200.0);
+        let top = 240.0 - field.height_at(87.0);
+        for (season, kind) in seasonal_kinds() {
+            let mut weather = falling_weather(season, kind, 87.0, top - 1.0);
+            let particle = weather.particles.pop().unwrap();
+            weather.push_debris(MaterialDebris {
+                particle,
+                amount: 13.125,
+                ignore_key: None,
+                ignore_for: 0.0,
+            });
+            weather.tick_with_field(0.05, 300, 240, &[], &field);
+            assert!(weather.debris().is_empty(), "{kind:?}");
+            assert!(weather.landings().is_empty());
+            assert_eq!(weather.landing_amounts().len(), 1);
+            assert_eq!(weather.landing_amounts()[0].amount, 13.125);
+            assert_eq!(weather.landing_amounts()[0].kind, kind);
+            weather.tick_with_field(0.05, 300, 240, &[], &field);
+            assert!(weather.landing_amounts().is_empty());
+        }
+    }
+
+    #[test]
+    fn local_field_depth_does_not_turn_the_whole_monitor_into_a_flat_floor() {
+        let mut field = crate::seasonal::Field::default();
+        field.resize(300.0, 240.0);
+        field.deposit(87.0, 180.0);
+        let top = 240.0 - field.height_at(87.0);
+        assert!(top < 225.0);
+        assert_eq!(field.height_at(240.0), 0.0);
+        let mut weather = falling_weather(Season::Winter, ParticleKind::Snowflake, 87.0, top - 6.0);
+        weather.particles.push(Particle {
+            x: 240.0,
+            ..weather.particles[0]
+        });
+        weather.tick_with_field(0.05, 300, 240, &[], &field);
+        assert_eq!(weather.landings().len(), 1);
+        assert!((weather.landings()[0] - 87.0).abs() < 1.0);
+        assert!(weather.particles()[1].y > top - 6.0);
+    }
+
+    #[test]
+    fn the_first_crossed_window_or_ground_profile_receives_the_precipitation() {
+        let mut field = crate::seasonal::Field::default();
+        field.resize(300.0, 240.0);
+        field.deposit(87.0, 300.0);
+        for (window_y, window_first) in [(200.0, true), (220.0, false)] {
+            let mut weather = falling_weather(Season::Winter, ParticleKind::Snowflake, 87.0, 195.0);
+            weather.particles[0].vy = 600.0;
+            let surface = LandingSurface {
+                left: 0.0,
+                right: 300.0,
+                ..surface(51, window_y)
+            };
+            weather.tick_with_field(0.05, 300, 240, &[surface], &field);
+            if window_first {
+                assert!(weather.landings().is_empty());
+                assert_eq!(weather.window_snow().len(), 1);
+                assert_eq!(weather.window_snow()[0].y, window_y);
+                assert_eq!(weather.window_snow()[0].amount, 7.0);
+            } else {
+                assert!(weather.window_snow().is_empty());
+                assert_eq!(weather.landing_amounts().len(), 1);
+                assert_eq!(weather.landing_amounts()[0].amount, 7.0);
+            }
+        }
+    }
+
+    #[test]
+    fn swept_field_collision_catches_a_mound_between_clear_endpoints() {
+        let mut field = crate::seasonal::Field::default();
+        field.resize(300.0, 240.0);
+        field.deposit(87.0, 180.0);
+        let profile = CollisionProfile::new(240.0, Some(&field), &[], &[], &[]);
+        let from = (20.0, 222.0);
+        let to = (160.0, 223.0);
+        assert!(from.1 < profile.ground_top_at(from.0));
+        assert!(to.1 < profile.ground_top_at(to.0));
+        let hit = profile.first_hit(from, to, 0.0, None).unwrap();
+        assert!(hit.surface.is_none());
+        assert!((50.0..130.0).contains(&hit.x));
+        assert!((0.0..1.0).contains(&hit.t));
+    }
+
+    #[test]
+    fn mixed_window_material_lands_on_the_combined_crest_and_keeps_the_bare_origin() {
+        let surface = surface(53, 180.0);
+        let mut weather = falling_weather(Season::Spring, ParticleKind::Petal, 89.0, 0.0);
+        weather.deposit_window_material(84.0, surface, ParticleKind::SpringLeaf, 112.0);
+        weather.deposit_window_material(94.0, surface, ParticleKind::Petal, 112.0);
+        let crest: f32 = weather
+            .window_snow()
+            .iter()
+            .map(|pile| crate::seasonal::snow_mound_height(89.0 - pile.x, pile.amount))
+            .sum();
+        weather.particles[0].y = surface.y - crest - 1.0;
+        weather.tick_with_surfaces(0.05, 300, 240, &[surface]);
+        assert!(weather.landings().is_empty());
+        assert!(weather.debris().is_empty());
+        assert!((mass(&weather) - 236.0).abs() < 0.001);
+        assert!(weather.window_snow().iter().all(|pile| pile.y == surface.y));
+        assert!(weather
+            .supports
+            .iter()
+            .all(|support| support.key == surface.key));
+        assert!(weather.particles()[0].y < 0.0);
+    }
+
+    #[test]
+    fn a_higher_crest_wins_even_when_its_bare_window_is_lower() {
+        let upper = LandingSurface {
+            left: 0.0,
+            right: 300.0,
+            ..surface(61, 120.0)
+        };
+        let lower = LandingSurface {
+            left: 0.0,
+            right: 300.0,
+            ..surface(62, 150.0)
+        };
+        for surfaces in [[upper, lower], [lower, upper]] {
+            let mut weather = falling_weather(Season::Winter, ParticleKind::Snowflake, 84.0, 85.0);
+            weather.particles[0].vy = 900.0;
+            weather.deposit_window_material(84.0, lower, ParticleKind::Snowflake, 1000.0);
+            weather.tick_with_surfaces(0.05, 300, 240, &surfaces);
+            assert!(weather.landings().is_empty());
+            assert!(weather.window_snow().iter().all(|pile| pile.y == lower.y));
+            assert!((mass(&weather) - 1007.0).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn window_crests_are_grouped_by_support_identity_and_origin() {
+        let first = surface(71, 180.0);
+        let second = LandingSurface {
+            key: first.key + 1,
+            ..first
+        };
+        let mut weather = falling_weather(Season::Spring, ParticleKind::Petal, 89.0, 0.0);
+        weather.deposit_window_material(84.0, first, ParticleKind::SpringLeaf, 112.0);
+        weather.deposit_window_material(94.0, second, ParticleKind::Petal, 112.0);
+        let profile = CollisionProfile::new(
+            240.0,
+            None,
+            &[first, second],
+            &weather.window_snow,
+            &weather.supports,
+        );
+        assert!(profile
+            .first_hit((89.0, 140.0), (89.0, 145.0), 0.0, None)
+            .is_none());
+        let moved = LandingSurface {
+            host_left: first.host_left + 20.0,
+            ..first
+        };
+        let profile = CollisionProfile::new(
+            240.0,
+            None,
+            &[moved],
+            &weather.window_snow,
+            &weather.supports,
+        );
+        assert!(profile
+            .first_hit((84.0, 158.0), (84.0, 166.0), 0.0, None)
+            .is_none());
+    }
+
+    #[test]
+    fn respawning_above_a_towering_field_does_not_land_the_same_particle_again() {
+        let mut field = crate::seasonal::Field::default();
+        field.resize(300.0, 240.0);
+        field.deposit(87.0, 100_000.0);
+        let mut weather = falling_weather(Season::Winter, ParticleKind::Snowflake, 87.0, 0.0);
+        weather.tick_with_field(0.0, 300, 240, &[], &field);
+        assert_eq!(weather.landings().len(), 1);
+        let particle = weather.particles()[0];
+        assert!(particle.y + particle.size < 240.0 - field.height_at(particle.x));
+        weather.tick_with_field(0.0, 300, 240, &[], &field);
+        assert!(weather.landings().is_empty());
+    }
+
+    #[test]
+    fn an_empty_field_preserves_the_legacy_surface_tick_results() {
+        let mut field = crate::seasonal::Field::default();
+        field.resize(300.0, 240.0);
+        for (season, kind) in seasonal_kinds() {
+            let mut legacy = falling_weather(season, kind, 84.0, 58.0);
+            let mut profiled = legacy.clone();
+            for _ in 0..100 {
+                legacy.tick_with_surfaces(0.02, 300, 240, &[surface(81, 120.0)]);
+                profiled.tick_with_field(0.02, 300, 240, &[surface(81, 120.0)], &field);
+                assert_eq!(legacy.particles(), profiled.particles());
+                assert_eq!(legacy.landing_amounts(), profiled.landing_amounts());
+                assert_eq!(legacy.window_snow(), profiled.window_snow());
+                assert_eq!(legacy.rng, profiled.rng);
+            }
+        }
+    }
+
+    #[test]
+    fn every_material_kind_can_accumulate_above_the_legacy_height_limit() {
+        for (season, kind) in seasonal_kinds() {
+            let (mut weather, surface) = resting_weather(season, kind, 10_000.0);
+            assert_eq!(weather.window_snow()[0].amount, 10_000.0);
+            let before = pile_height(weather.window_snow()[0]);
+            assert!(before > 16.0, "{kind:?}");
+            assert_eq!(
+                weather.deposit_window_material(84.0, surface, kind, 30_000.0),
+                0.0
+            );
+            let pile = weather.window_snow()[0];
+            assert_eq!(pile.amount, 40_000.0);
+            assert_eq!(pile.blocks, 16);
+            assert!((pile_height(pile) - before * 2.0).abs() < 0.001);
+            assert!(weather.debris().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_cursor_can_reach_the_combined_crest_of_every_material_kind() {
+        use crate::seasonal::Pointer;
+        for (season, kind) in seasonal_kinds() {
+            let (mut weather, surface) = resting_weather(season, kind, 112.0);
+            weather.deposit_window_material(94.0, surface, kind, 112.0);
+            let x = 89.0;
+            let crest: f32 = weather
+                .window_snow()
+                .iter()
+                .map(|pile| crate::seasonal::snow_mound_height(x - pile.x, pile.amount))
+                .sum();
+            let before = mass(&weather);
+            weather.interact(
+                Some(Pointer {
+                    x,
+                    y: surface.y - crest + 1.0,
+                    dx: 1.0,
+                    down: true,
+                    ..Pointer::default()
+                }),
+                None,
+                0.02,
+            );
+            assert!(!weather.debris().is_empty(), "{kind:?}");
+            assert!(weather
+                .debris()
+                .iter()
+                .all(|grain| grain.particle.kind == kind));
+            assert!((mass(&weather) - before).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn detaching_material_scatter_keeps_mass_kind_inertia_and_cloud_extent() {
+        for (season, kind) in seasonal_kinds() {
+            let (mut weather, surface) = resting_weather(season, kind, 75.25);
+            weather.lift_pile(0, 45.125, 110.0, -90.0, false);
+            assert!((2..=32).contains(&weather.debris().len()));
+            assert!((weather.window_snow()[0].amount - 30.125).abs() < 0.001);
+            assert!((mass(&weather) - 75.25).abs() < 0.001);
+            let min_x = weather
+                .debris()
+                .iter()
+                .map(|grain| grain.particle.x)
+                .fold(f32::INFINITY, f32::min);
+            let max_x = weather
+                .debris()
+                .iter()
+                .map(|grain| grain.particle.x)
+                .fold(f32::NEG_INFINITY, f32::max);
+            assert!(max_x - min_x > 10.0, "{kind:?}");
+            let first = weather.debris()[0].particle;
+            assert!(weather.debris().iter().any(|grain| {
+                grain.particle.vx != first.vx
+                    && grain.particle.vy != first.vy
+                    && grain.particle.angle != first.angle
+                    && grain.particle.spin != first.spin
+            }));
+            assert!(weather.debris().iter().all(|grain| {
+                let p = grain.particle;
+                grain.amount > 0.0
+                    && p.kind == kind
+                    && p.vx > 70.0
+                    && p.vy < -65.0
+                    && p.y <= surface.y
+                    && grain.ignore_key == Some(surface.key)
+                    && grain.ignore_for == 0.16
+            }));
+        }
+    }
+
+    #[test]
+    fn a_large_shed_is_bounded_and_is_not_recreated_on_the_next_tick() {
+        for (season, kind) in seasonal_kinds() {
+            let (mut weather, _) = resting_weather(season, kind, 1000.25);
+            weather.tick(0.0, 300, 240);
+            assert_eq!(weather.debris().len(), 32, "{kind:?}");
+            assert!((mass(&weather) - 1000.25).abs() < 0.001);
+            weather.tick(0.0, 300, 240);
+            assert_eq!(weather.debris().len(), 32, "{kind:?}");
+            assert!((mass(&weather) - 1000.25).abs() < 0.001);
+            assert!(weather.window_snow().is_empty());
+        }
+    }
+
+    #[test]
+    fn scattering_into_a_full_debris_pool_remains_conservative() {
+        for (season, kind) in seasonal_kinds() {
+            let (mut weather, _) = resting_weather(season, kind, 95.25);
+            for index in 0..MAX_MATERIAL_DEBRIS {
+                weather.push_debris(MaterialDebris {
+                    particle: Particle {
+                        x: (index % 300) as f32,
+                        y: 100.0,
+                        vx: 10.0,
+                        vy: 20.0,
+                        size: 4.0,
+                        angle: 0.0,
+                        spin: 0.0,
+                        phase: 0.0,
+                        kind,
+                    },
+                    amount: 0.5,
+                    ignore_key: None,
+                    ignore_for: 0.0,
+                });
+            }
+            let before = mass(&weather);
+            weather.lift_pile(0, 95.25, 50.0, -40.0, false);
+            assert!(weather.window_snow().is_empty());
+            assert_eq!(weather.debris().len(), MAX_MATERIAL_DEBRIS);
+            assert!((mass(&weather) - before).abs() < 0.002, "{kind:?}");
+            assert!(weather
+                .debris()
+                .iter()
+                .all(|grain| grain.particle.kind == kind));
+        }
+    }
+
     #[test]
     fn bounded_cells_and_debris_overflow_preserve_mass_and_material_kind() {
         let (mut weather, surface) =
@@ -1653,7 +2438,7 @@ mod tests {
             weather.deposit_window_material(84.0, surface, ParticleKind::AutumnLeaf, 300.0);
         assert_eq!(weather.window_snow()[0].amount + leftover, 312.0);
         assert_eq!(weather.window_snow()[0].blocks, 16);
-        assert_eq!(leftover, 120.0);
+        assert_eq!(leftover, 0.0);
         for index in 0..MAX_MATERIAL_DEBRIS + 40 {
             weather.push_debris(MaterialDebris {
                 particle: Particle {
@@ -1688,7 +2473,7 @@ mod tests {
             .debris()
             .iter()
             .any(|d| d.particle.kind == ParticleKind::Petal && d.amount == 0.25));
-        let expected = 192.0 + (MAX_MATERIAL_DEBRIS + 40) as f32 * 0.5 + 0.25;
+        let expected = 312.0 + (MAX_MATERIAL_DEBRIS + 40) as f32 * 0.5 + 0.25;
         assert!((mass(&weather) - expected).abs() < 0.001);
         for index in 0..MAX_WINDOW_MATERIAL + 5 {
             weather.deposit_window_material(

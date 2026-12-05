@@ -27,8 +27,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
+use crate::seasonal::material::{draw_loose_material, material_color};
 use crate::seasonal::{
     draw_snow_mound, snow_mound_height, Canvas, Cleaner, Input, Pet, PetRequest, Pointer, Scene,
+    SnowLoad, SnowProfile,
 };
 use crate::seasons::{LandingSurface, Particle, ParticleKind, Season, Weather};
 use crate::shell::Rect;
@@ -105,6 +107,68 @@ impl WeatherOverlay {
         self.season
     }
 
+    /// Desktop-coordinate profiles are sampled by pet and decoration physics
+    /// before advancing, then refreshed once all contacts have been applied.
+    pub fn snow_profiles(&self) -> Vec<SnowProfile> {
+        if self.season != Season::Winter {
+            return Vec::new();
+        }
+        self.screens
+            .iter()
+            .filter_map(|screen| {
+                screen.scene.field.profile(
+                    screen.rect.left as f32,
+                    screen.rect.top as f32 + screen.floor,
+                )
+            })
+            .collect()
+    }
+
+    pub fn snow_profile(&self, area: Rect) -> Option<SnowProfile> {
+        if self.season != Season::Winter {
+            return None;
+        }
+        let screen = self.screens.iter().find(|screen| screen.rect == area)?;
+        screen.scene.field.profile(
+            screen.rect.left as f32,
+            screen.rect.top as f32 + screen.floor,
+        )
+    }
+
+    fn press_snow(&mut self, loads: &[SnowLoad]) {
+        if self.season != Season::Winter {
+            return;
+        }
+        for load in loads.iter().filter(|load| {
+            [load.x, load.y, load.width, load.fraction]
+                .iter()
+                .all(|v| v.is_finite())
+                && load.width > 0.0
+                && load.fraction > 0.0
+        }) {
+            if let Some(screen) = self.screens.iter_mut().find(|screen| {
+                if screen.busy
+                    || load.x < screen.rect.left as f32
+                    || load.x >= screen.rect.right as f32
+                {
+                    return false;
+                }
+                let surface = screen.rect.top as f32 + screen.floor
+                    - screen
+                        .scene
+                        .field
+                        .height_at(load.x - screen.rect.left as f32);
+                (load.y - surface).abs() <= 12.0
+            }) {
+                screen.scene.field.press(
+                    load.x - screen.rect.left as f32,
+                    load.width * 0.34,
+                    load.fraction,
+                );
+            }
+        }
+    }
+
     /// Synchronize monitor state, advance each local simulation, and present
     /// no more than 30 frames per second. A true busy flag suppresses and
     /// releases that monitor's native overlay while preserving its simulation.
@@ -114,6 +178,17 @@ impl WeatherOverlay {
         screens: &[crate::christmas::Screen],
         pointer: Option<Pointer>,
         pet: Option<Pet>,
+    ) -> Option<PetRequest> {
+        self.tick_with_loads(dt, screens, pointer, pet, &[])
+    }
+
+    pub fn tick_with_loads(
+        &mut self,
+        dt: f32,
+        screens: &[crate::christmas::Screen],
+        pointer: Option<Pointer>,
+        pet: Option<Pet>,
+        loads: &[SnowLoad],
     ) -> Option<PetRequest> {
         if self.season == Season::Off {
             self.screens.clear();
@@ -134,6 +209,7 @@ impl WeatherOverlay {
         let mut request = None;
         for screen in &mut self.screens {
             if screen.busy {
+                screen.scene.cancel_easter();
                 continue;
             }
             let (width, _) = screen.dimensions;
@@ -210,9 +286,13 @@ impl WeatherOverlay {
                 })
                 .collect();
             screen.scene.field.resize(width as f32, floor);
-            screen
-                .weather
-                .tick_with_surfaces(dt, width, floor.max(1.0) as u32, &window_surfaces);
+            screen.weather.tick_with_field(
+                dt,
+                width,
+                floor.max(1.0) as u32,
+                &window_surfaces,
+                &screen.scene.field,
+            );
             screen.weather.interact(local_pointer, local_pet, dt);
             for landing in screen.weather.landing_amounts() {
                 screen.scene.field.deposit(landing.x, landing.amount);
@@ -236,6 +316,21 @@ impl WeatherOverlay {
         }
         self.transfer_airborne_snow();
         self.tick_cleaner(dt);
+        for screen in &mut self.screens {
+            if screen.busy || !screen.layer.as_ref().is_some_and(|layer| layer.visible) {
+                continue;
+            }
+            if let Some(offset) = route_offset(&self.cleaner_route, screen.rect) {
+                let local_x = self.cleaner.x - offset;
+                if let Some(mut caught) = screen.scene.cleaner_encounter(&mut self.cleaner, local_x)
+                {
+                    caught.x += screen.rect.left as f32;
+                    caught.y += screen.rect.top as f32;
+                    request = Some(caught);
+                }
+            }
+        }
+        self.press_snow(loads);
         let now = Instant::now();
         let due = self
             .last_frame
@@ -606,7 +701,11 @@ impl WeatherOverlay {
 
             synced.push(screen);
         }
-        // Any old entries left in old drop here, closing their windows.
+        // Refund snow borrowed from the shared vehicle before a removed or
+        // resized monitor drops its scene, field and native window.
+        for screen in &mut old {
+            screen.scene.easter.return_to_cleaner(&mut self.cleaner);
+        }
         self.screens = synced;
         let present = self.screens.iter().fold([0_u32; 4], |mut counts, screen| {
             for (total, count) in counts.iter_mut().zip(screen.scene.reward_counts()) {
@@ -960,21 +1059,13 @@ unsafe extern "system" fn weather_proc(
 
 const PIXEL_BLOCK: i32 = 4;
 
-fn draw_weather(pixels: &mut [u32], stride: usize, weather: &Weather) {
+/// Render the simulated weather into a pixel buffer without creating native windows.
+pub fn draw_weather(pixels: &mut [u32], stride: usize, weather: &Weather) {
     for particle in weather.particles() {
         draw_weather_particle(pixels, stride, particle);
     }
     for grain in weather.debris() {
-        if grain.particle.kind == ParticleKind::Snowflake {
-            draw_snow_mound(
-                &mut Canvas { pixels, stride },
-                grain.particle.x,
-                grain.particle.y,
-                grain.amount,
-            );
-        } else {
-            draw_weather_particle(pixels, stride, &grain.particle);
-        }
+        draw_loose_material(pixels, stride, &grain.particle, grain.amount);
     }
     draw_window_snow(pixels, stride, weather.window_snow());
 }
@@ -1106,25 +1197,31 @@ fn draw_fluff(pixels: &mut [u32], stride: usize, particle: &Particle) {
 }
 
 fn draw_window_snow(pixels: &mut [u32], stride: usize, piles: &[crate::seasons::WindowSnow]) {
-    if stride == 0 {
+    let height = pixels.len().checked_div(stride).unwrap_or(0);
+    if height == 0 {
         return;
     }
-    let mut snow: Vec<_> = piles
+    let mut material: Vec<_> = piles
         .iter()
-        .filter(|pile| pile.kind == ParticleKind::Snowflake)
         .filter(|pile| {
             [pile.x, pile.y, pile.amount].iter().all(|v| v.is_finite()) && pile.amount > 0.0
         })
         .collect();
-    snow.sort_unstable_by(|a, b| a.y.total_cmp(&b.y));
-    let mut depth = vec![0.0; stride];
-    let mut canvas = Canvas { pixels, stride };
+    material.sort_unstable_by(|a, b| {
+        a.y.total_cmp(&b.y)
+            .then(material_kind_order(a.kind).cmp(&material_kind_order(b.kind)))
+            .then(a.x.total_cmp(&b.x))
+            .then(a.amount.total_cmp(&b.amount))
+    });
+    let mut depth = vec![0.0_f64; stride];
     let mut first = 0;
-    while first < snow.len() {
-        let y = snow[first].y;
-        let end = first + snow[first..].partition_point(|pile| pile.y == y);
+    while first < material.len() {
+        let y = material[first].y;
+        let end = first + material[first..].partition_point(|pile| pile.y == y);
         depth.fill(0.0);
-        for pile in &snow[first..end] {
+        // Every kind shares the same support depth. In particular, petals and
+        // green leaves must stack rather than paint over one another's volume.
+        for pile in &material[first..end] {
             let radius = (f64::from(pile.amount) * f64::from(crate::seasonal::MATERIAL_CELL_WIDTH)
                 / 0.55)
                 .sqrt();
@@ -1137,56 +1234,32 @@ fn draw_window_snow(pixels: &mut [u32], stride: usize, piles: &[crate::seasons::
                 .max(0.0)
                 .min(stride as f64) as usize;
             for (offset, column) in depth[left..right].iter_mut().enumerate() {
-                *column += snow_mound_height((left + offset) as f32 + 0.5 - pile.x, pile.amount);
-            }
-        }
-        for (x, &height) in depth.iter().enumerate() {
-            if height > 0.0 {
-                canvas.detail_rect(x as f32, y - height, 1.0, height, 0xffeef9ff);
+                let x = left + offset;
+                let addition = f64::from(snow_mound_height(x as f32 + 0.5 - pile.x, pile.amount));
+                let base = f64::from(y) - *column;
+                let top = (base - addition).floor().clamp(0.0, height as f64) as usize;
+                let bottom = base.ceil().clamp(0.0, height as f64) as usize;
+                if addition > 0.0 {
+                    for row in top..bottom {
+                        pixels[row * stride + x] =
+                            material_color(pile.kind, x as i32, row as i32, pile.x * 0.07);
+                    }
+                }
+                *column += addition;
             }
         }
         first = end;
     }
-    let pixels = canvas.pixels;
-    for pile in piles
-        .iter()
-        .filter(|pile| pile.kind != ParticleKind::Snowflake)
-    {
-        let count = pile.blocks.clamp(1, 16) as usize;
-        for index in 0..count {
-            let row = index / 4;
-            let row_count = (count - row * 4).min(4);
-            let particle = Particle {
-                x: pile.x + (index % 4) as f32 * 8.0 - (row_count - 1) as f32 * 4.0,
-                y: pile.y - 4.0 - row as f32 * 4.0,
-                vx: 0.0,
-                vy: 0.0,
-                size: 4.0,
-                angle: index as f32 * 1.37,
-                spin: 0.0,
-                phase: pile.x * 0.07 + index as f32,
-                kind: pile.kind,
-            };
-            match pile.kind {
-                ParticleKind::AutumnLeaf => draw_leaf(
-                    pixels,
-                    stride,
-                    &particle,
-                    autumn_color(particle.phase),
-                    [255, 225, 150, 245],
-                ),
-                ParticleKind::SummerLeaf | ParticleKind::SpringLeaf => draw_leaf(
-                    pixels,
-                    stride,
-                    &particle,
-                    [79, 151, 76, 245],
-                    [168, 207, 113, 245],
-                ),
-                ParticleKind::Petal => draw_petal(pixels, stride, &particle),
-                ParticleKind::Fluff => draw_fluff(pixels, stride, &particle),
-                ParticleKind::Snowflake => unreachable!(),
-            }
-        }
+}
+
+fn material_kind_order(kind: ParticleKind) -> u8 {
+    match kind {
+        ParticleKind::Snowflake => 0,
+        ParticleKind::AutumnLeaf => 1,
+        ParticleKind::SummerLeaf => 2,
+        ParticleKind::Fluff => 3,
+        ParticleKind::SpringLeaf => 4,
+        ParticleKind::Petal => 5,
     }
 }
 
@@ -1350,10 +1423,6 @@ mod tests {
                 "{areas:?}"
             );
         }
-        assert_eq!(
-            areas[0], areas[1],
-            "detaching a pile must not change its visible volume"
-        );
 
         pixels.fill(0);
         draw_window_snow(
@@ -1372,6 +1441,174 @@ mod tests {
             (area as f32 - 9000.0).abs() < 450.0,
             "overlapping piles hid material: {area}"
         );
+    }
+
+    fn loose_particle(kind: ParticleKind, x: f32, y: f32) -> Particle {
+        Particle {
+            x,
+            y,
+            vx: 0.0,
+            vy: 0.0,
+            size: 4.0,
+            angle: 0.0,
+            spin: 0.7,
+            phase: 0.4,
+            kind,
+        }
+    }
+
+    #[test]
+    fn detached_snow_is_a_sparse_cloud_of_small_grains_with_conserved_area() {
+        let (width, height) = (512, 320);
+        for amount in [0.5, 3.5, 7.0, 112.0, 1000.0] {
+            let mut airborne = vec![0; width * height];
+            let particle = loose_particle(ParticleKind::Snowflake, 256.0, 160.0);
+            draw_loose_material(&mut airborne, width, &particle, amount);
+            let area = airborne.iter().filter(|&&pixel| pixel != 0).count();
+            assert_eq!(area, (amount * 6.0).round() as usize, "{amount}");
+            let mut stationary = vec![0; width * height];
+            draw_window_snow(
+                &mut stationary,
+                width,
+                &[crate::seasons::WindowSnow {
+                    x: particle.x,
+                    y: particle.y,
+                    kind: particle.kind,
+                    amount,
+                    blocks: 16,
+                }],
+            );
+            assert_ne!(
+                airborne, stationary,
+                "detached snow must lose its mound shape"
+            );
+            if amount >= 112.0 {
+                let occupied: Vec<_> = airborne
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, &pixel)| {
+                        (pixel != 0).then_some((index % width, index / width))
+                    })
+                    .collect();
+                let left = occupied.iter().map(|&(x, _)| x).min().unwrap();
+                let right = occupied.iter().map(|&(x, _)| x).max().unwrap();
+                let top = occupied.iter().map(|&(_, y)| y).min().unwrap();
+                let bottom = occupied.iter().map(|&(_, y)| y).max().unwrap();
+                assert!((right - left + 1) * (bottom - top + 1) > area * 2);
+                assert!(airborne.chunks_exact(width).all(|row| {
+                    let mut run = 0;
+                    row.iter().all(|&pixel| {
+                        run = if pixel == 0 { 0 } else { run + 1 };
+                        run <= 8
+                    })
+                }));
+            }
+        }
+    }
+
+    #[test]
+    fn dry_window_and_airborne_material_show_the_whole_amount_and_keep_their_colours() {
+        let (width, height) = (800, 600);
+        for kind in [
+            ParticleKind::AutumnLeaf,
+            ParticleKind::SummerLeaf,
+            ParticleKind::SpringLeaf,
+            ParticleKind::Petal,
+            ParticleKind::Fluff,
+        ] {
+            for amount in [1000.0, 10_000.0] {
+                let mut stationary = vec![0; width * height];
+                draw_window_snow(
+                    &mut stationary,
+                    width,
+                    &[crate::seasons::WindowSnow {
+                        x: 400.0,
+                        y: 500.0,
+                        blocks: 16,
+                        kind,
+                        amount,
+                    }],
+                );
+                let on_window = stationary.iter().filter(|&&pixel| pixel != 0).count();
+                assert!(
+                    (on_window as f32 - amount * 6.0).abs() < amount * 0.3,
+                    "{kind:?}: {on_window}"
+                );
+                assert!(stationary.iter().any(|&pixel| {
+                    pixel != 0 && pixel != 0xffeef9ff && pixel != 0xffffffff && pixel != 0xffbddae8
+                }));
+                let mut airborne = vec![0; width * height];
+                draw_loose_material(
+                    &mut airborne,
+                    width,
+                    &loose_particle(kind, 400.0, 300.0),
+                    amount,
+                );
+                let in_air = airborne.iter().filter(|&&pixel| pixel != 0).count();
+                assert_eq!(in_air, (amount * 6.0).round() as usize, "{kind:?}");
+                assert!((on_window as f32 - in_air as f32).abs() < in_air as f32 * 0.05);
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_window_material_stacks_without_hidden_volume_or_order_dependence() {
+        let (width, height) = (512, 360);
+        for kinds in [
+            [ParticleKind::SpringLeaf, ParticleKind::Petal],
+            [ParticleKind::SummerLeaf, ParticleKind::Fluff],
+            [ParticleKind::AutumnLeaf, ParticleKind::Snowflake],
+        ] {
+            let piles = [0, 1].map(|index| crate::seasons::WindowSnow {
+                x: 252.0 + index as f32 * 8.0,
+                y: 300.0,
+                blocks: 1,
+                kind: kinds[index],
+                amount: 750.0,
+            });
+            let mut pixels = vec![0; width * height];
+            draw_window_snow(&mut pixels, width, &piles);
+            let area = pixels.iter().filter(|&&pixel| pixel != 0).count();
+            assert!((area as f32 - 9000.0).abs() < 450.0, "{kinds:?}: {area}");
+            let first_colours = [0, 1, 2, 3].map(|x| material_color(kinds[0], x * 3, 0, 0.0));
+            let second_colours = [0, 1, 2, 3].map(|x| material_color(kinds[1], x * 3, 0, 0.0));
+            assert!(pixels.iter().any(|pixel| first_colours.contains(pixel)));
+            assert!(pixels.iter().any(|pixel| second_colours.contains(pixel)));
+            let mut reversed = vec![0; width * height];
+            draw_window_snow(&mut reversed, width, &[piles[1], piles[0]]);
+            assert_eq!(pixels, reversed);
+        }
+    }
+
+    #[test]
+    fn uncapped_material_renderers_clip_to_the_viewport_and_reject_invalid_input() {
+        let mut pixels = vec![0; 64 * 48];
+        let huge = loose_particle(ParticleKind::Snowflake, 32.0, 24.0);
+        draw_loose_material(&mut pixels, 64, &huge, f32::MAX);
+        assert!(pixels.iter().any(|&pixel| pixel != 0));
+        pixels.fill(0);
+        draw_window_snow(
+            &mut pixels,
+            64,
+            &[crate::seasons::WindowSnow {
+                x: 32.0,
+                y: 48.0,
+                kind: ParticleKind::SummerLeaf,
+                amount: f32::MAX,
+                blocks: 1,
+            }],
+        );
+        assert!(pixels.iter().all(|&pixel| pixel != 0));
+        pixels.fill(0);
+        for amount in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            draw_loose_material(&mut pixels, 64, &huge, amount);
+        }
+        draw_loose_material(&mut pixels, 0, &huge, 10.0);
+        draw_loose_material(&mut pixels, 65 * 48, &huge, 10.0);
+        assert!(pixels.iter().all(|&pixel| pixel == 0));
+        let waiting = Particle { y: -1000.0, ..huge };
+        draw_weather_particle(&mut pixels, 64, &waiting);
+        assert!(pixels.iter().all(|&pixel| pixel == 0));
     }
 
     fn snow_overlay(origins: &[i32]) -> WeatherOverlay {
@@ -1411,6 +1648,57 @@ mod tests {
                             .sum::<f32>()
                 })
                 .sum::<f32>()
+    }
+
+    #[test]
+    fn decoration_loads_press_only_the_matching_desktop_snow_profile() {
+        let mut overlay = snow_overlay(&[-800, -800, 800]);
+        overlay.screens[1].rect.top = -600;
+        overlay.screens[1].rect.bottom = 0;
+        for screen in &mut overlay.screens {
+            screen.scene.field.deposit(400.0, 6000.0);
+        }
+        let depths: Vec<_> = overlay
+            .screens
+            .iter()
+            .map(|screen| screen.scene.field.height_at(400.0))
+            .collect();
+        let before = loose_snow_total(&overlay);
+        let profiles = overlay.snow_profiles();
+        let surface = profiles[1].snow_surface_at(-400.0).unwrap();
+        assert!((surface - (-40.0 - depths[1])).abs() < 0.01);
+        assert_eq!(
+            overlay.snow_profile(overlay.screens[1].rect).unwrap(),
+            profiles[1]
+        );
+        let load = SnowLoad {
+            x: -400.0,
+            y: surface,
+            width: 60.0,
+            fraction: 0.08,
+        };
+        overlay.press_snow(&[load]);
+        let dent = depths[1] - overlay.screens[1].scene.field.height_at(400.0);
+        assert!(dent > 0.0 && dent <= 3.0, "landing dent: {dent}");
+        assert_eq!(overlay.screens[0].scene.field.height_at(400.0), depths[0]);
+        assert_eq!(overlay.screens[2].scene.field.height_at(400.0), depths[2]);
+        assert!((loose_snow_total(&overlay) - before).abs() < 0.05);
+
+        let pressed = overlay.screens[1].scene.field.cells().to_vec();
+        overlay.press_snow(&[
+            SnowLoad {
+                y: surface - 100.0,
+                ..load
+            },
+            SnowLoad {
+                x: f32::NAN,
+                ..load
+            },
+            SnowLoad { width: 0.0, ..load },
+        ]);
+        overlay.screens[1].busy = true;
+        overlay.press_snow(&[load]);
+        assert_eq!(overlay.screens[1].scene.field.cells(), pressed);
     }
 
     #[test]
@@ -1651,6 +1939,63 @@ mod tests {
         assert!(overlay.cleaner.active);
         assert!((overlay.cleaner.x - 305.2).abs() < 0.01);
         assert_eq!(overlay.cleaner.material, 123.0);
+    }
+
+    #[test]
+    fn removed_or_resized_monitor_refunds_the_active_snowball_loan_once() {
+        use crate::seasonal::easter::EasterEggs;
+        for resize in [false, true] {
+            let mut overlay = WeatherOverlay::new();
+            overlay.set_season(Season::Winter);
+            overlay.synchronize_screens(&[monitor(0), monitor(800)]);
+            overlay.cleaner.active = true;
+            overlay.cleaner.material = 4000.0;
+            let pet = Some(Pet {
+                x: 250.0,
+                y: 560.0,
+                width: 64.0,
+                height: 40.0,
+                facing: 1,
+                available: true,
+                grounded: true,
+                on_ledge: false,
+            });
+            let mut caught = false;
+            for seed in 0..100 {
+                let eggs = &mut overlay.screens[0].scene.easter;
+                *eggs = EasterEggs::new(seed);
+                if eggs
+                    .encounter(
+                        Season::Winter,
+                        pet,
+                        800.0,
+                        560.0,
+                        &mut overlay.cleaner,
+                        180.0,
+                    )
+                    .is_some()
+                {
+                    caught = true;
+                    break;
+                }
+            }
+            assert!(caught);
+            assert!(overlay.cleaner.material < 4000.0);
+            let mut requested = vec![monitor(800)];
+            if resize {
+                let mut changed = monitor(0);
+                changed.work_area.bottom -= 10;
+                requested.push(changed);
+            }
+            overlay.synchronize_screens(&requested);
+            assert!((overlay.cleaner.material - 4000.0).abs() < 0.01);
+            assert!(overlay
+                .screens
+                .iter()
+                .all(|s| s.scene.easter.active().is_none()));
+            overlay.synchronize_screens(&requested);
+            assert!((overlay.cleaner.material - 4000.0).abs() < 0.01);
+        }
     }
 
     #[test]

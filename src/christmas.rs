@@ -3,6 +3,7 @@
 //! This module owns object identity, physical coordinates and seasonal state.
 //! Windows only supply monitor rectangles, mouse positions and pet events.
 
+use crate::seasonal::{SnowLoad, SnowProfile};
 use crate::shell::Rect;
 use crate::sprites::{self, PresentStyle, PropKind, TreeDecor};
 
@@ -205,6 +206,8 @@ pub struct Decoration {
     /// Resting on a stationary exposed window top; never follows a moving host.
     attached: bool,
     support: Option<LandingSurface>,
+    /// Bottom contact on deformable ground snow, independent of window attachment.
+    snow_support: Option<f32>,
     /// A shed object must clear its old host before it can land on it again.
     ignored_surface: Option<(usize, f32)>,
     /// Santa's deliveries are session objects, not part of the saved decoration set.
@@ -265,15 +268,18 @@ impl Decoration {
     }
 
     fn falling(&self, screen: &Screen) -> bool {
+        let rest_y = self
+            .snow_support
+            .map_or_else(|| self.floor(screen), |bottom| bottom - self.size().1);
         self.velocity_x.abs() > 0.5
-            || (!self.attached
-                && (self.y < self.floor(screen) - 0.01 || self.velocity_y.abs() > 0.01))
+            || (!self.attached && (self.y < rest_y - 0.01 || self.velocity_y.abs() > 0.01))
     }
 
     fn detach(&mut self, ignored_host: Option<usize>) {
         self.attached = false;
         self.attached_visible = true;
         self.support = None;
+        self.snow_support = None;
         self.ignored_surface = ignored_host.map(|key| (key, 0.35));
         // Coordinates and velocity describe the last real contact. Moving the
         // host must not teleport the object, clamp it, or cancel its momentum.
@@ -374,6 +380,7 @@ pub struct Scene {
     tree_palette: u8,
     drag: Option<Drag>,
     move_rng: Random,
+    snow_loads: Vec<SnowLoad>,
 }
 
 impl Scene {
@@ -411,6 +418,7 @@ impl Scene {
                 present_style: PresentStyle::from_index(index),
                 attached: false,
                 support: None,
+                snow_support: None,
                 ignored_surface: None,
                 temporary: false,
                 attached_visible: true,
@@ -431,6 +439,7 @@ impl Scene {
             tree_palette: 0,
             drag: None,
             move_rng: Random::new(seed ^ 0xA1D3_5EED_9347_0021),
+            snow_loads: Vec::new(),
         };
         scene.randomize(seed);
         scene
@@ -530,6 +539,7 @@ impl Scene {
             present_style: PresentStyle::from_index(id as usize),
             attached: false,
             support: None,
+            snow_support: None,
             ignored_surface: None,
             temporary: false,
             attached_visible: true,
@@ -609,6 +619,7 @@ impl Scene {
             object.attached = true;
             object.attached_visible = true;
             object.support = None;
+            object.snow_support = None;
             object.ignored_surface = None;
             object.velocity_x = 0.0;
             object.velocity_y = 0.0;
@@ -729,7 +740,11 @@ impl Scene {
             }
             // Each object keeps the pet's scale, limited only by its own display fit.
             object.scale = fit;
-            if retained.is_none() || changed_scale {
+            if retained.is_none()
+                || changed_scale
+                || old.is_some_and(|old| old.work_area != self.screens[screen].work_area)
+            {
+                object.snow_support = None;
                 object.velocity_y = 0.0;
             }
             object.clamp_to(&self.screens[screen]);
@@ -752,6 +767,7 @@ impl Scene {
         random.shuffle(&mut order);
         for (slot, &index) in order.iter().enumerate() {
             self.objects[index].screen = screens[slot % screens.len()];
+            self.objects[index].snow_support = None;
             self.objects[index].velocity_y = 0.0;
         }
         for screen_index in 0..self.screens.len() {
@@ -875,8 +891,57 @@ impl Scene {
 
     /// A combined simulation step for callers without a separate wall-time lifecycle.
     pub fn tick_with_surfaces(&mut self, dt: f32, surfaces: &[LandingSurface]) -> Vec<Landing> {
+        self.tick_with_snow(dt, surfaces, &[])
+    }
+
+    /// Use the same immutable snow surface as the pet and native seasonal overlay.
+    pub fn tick_with_snow(
+        &mut self,
+        dt: f32,
+        surfaces: &[LandingSurface],
+        snow: &[SnowProfile],
+    ) -> Vec<Landing> {
         self.advance_lifetimes(dt);
-        self.tick_physics(dt, surfaces)
+        self.tick_physics_with_snow(dt, surfaces, snow)
+    }
+
+    /// Correct settled contacts after the overlay applies this frame's small loads.
+    /// A falling, held or window-supported object keeps its physical coordinates.
+    pub fn follow_snow(&mut self, snow: &[SnowProfile]) {
+        let dragged = self.dragging();
+        for object in &mut self.objects {
+            if dragged == Some(object.id) || object.attached {
+                continue;
+            }
+            let screen = &self.screens[object.screen];
+            let (_, height) = object.size();
+            let bottom = object.y + height;
+            if let Some(old) = object.snow_support {
+                let next = ground_snow(screen, object.x + object.size().0 * 0.5, height, snow);
+                let target = next.unwrap_or(screen.work_area.bottom as f32);
+                if object.velocity_y.abs() <= 0.01 && target - old <= snow_step_height(object) {
+                    object.y = target - height;
+                    object.snow_support = next;
+                } else {
+                    object.snow_support = None;
+                }
+            } else if object.velocity_y.abs() <= 0.01
+                && (bottom - screen.work_area.bottom as f32).abs() <= 0.02
+            {
+                if let Some(surface) =
+                    ground_snow(screen, object.x + object.size().0 * 0.5, height, snow)
+                {
+                    // Snow accumulating under a resting object carries it upward.
+                    object.y = surface - height;
+                    object.snow_support = Some(surface);
+                }
+            }
+        }
+    }
+
+    /// Loads are consumed once; a stationary decoration does not excavate snow.
+    pub fn take_snow_loads(&mut self) -> Vec<SnowLoad> {
+        std::mem::take(&mut self.snow_loads)
     }
 
     pub fn needs_window_surfaces(&self) -> bool {
@@ -889,7 +954,18 @@ impl Scene {
     /// Swept bottom-edge contacts catch even a fast throw between rendered frames.
     /// Window tops are one-way: objects pass up through them and settle on descent.
     pub fn tick_physics(&mut self, dt: f32, surfaces: &[LandingSurface]) -> Vec<Landing> {
+        self.tick_physics_with_snow(dt, surfaces, &[])
+    }
+
+    fn tick_physics_with_snow(
+        &mut self,
+        dt: f32,
+        surfaces: &[LandingSurface],
+        snow: &[SnowProfile],
+    ) -> Vec<Landing> {
         let mut landed = Vec::new();
+        self.snow_loads.clear();
+        self.follow_snow(snow);
         if !dt.is_finite() || dt <= 0.0 {
             return landed;
         }
@@ -908,6 +984,7 @@ impl Scene {
             }
             let profile = physics_profile(object.kind);
             if object.attached {
+                object.snow_support = None;
                 object.slide_on_support(dt, profile);
                 continue;
             }
@@ -916,17 +993,63 @@ impl Scene {
             let (width, height) = object.size();
             let low_x = screen.work_area.left as f32;
             let high_x = (screen.work_area.right as f32 - width).max(low_x);
-            if object.y >= floor - 0.01 && object.velocity_y.abs() < 0.01 {
-                object.y = floor;
-                object.velocity_y = 0.0;
-                object.x += horizontal_step(&mut object.velocity_x, profile.ground_drag, dt);
-                let clamped = object.x.clamp(low_x, high_x);
-                if clamped != object.x {
+            if object.snow_support.is_none() && object.velocity_y >= 0.0 && !screen.busy {
+                if let Some(surface) = ground_snow(screen, object.x + width * 0.5, height, snow)
+                    .filter(|surface| object.y <= *surface && object.y + height > *surface)
+                {
+                    // A released sprite may already overlap the soft surface.
+                    // Resolve that contact before gravity can pull it through.
+                    object.y = surface - height;
+                    object.velocity_y = 0.0;
+                    object.velocity_x *= profile.landing_retention * 0.55;
+                    object.snow_support = Some(surface);
+                    self.snow_loads.push(SnowLoad {
+                        x: object.x + width * 0.5,
+                        y: surface,
+                        width,
+                        fraction: 0.08,
+                    });
+                }
+            }
+            if (object.snow_support.is_some() || object.y >= floor - 0.01)
+                && object.velocity_y.abs() < 0.01
+            {
+                let old_x = object.x;
+                let old_bottom = object.y + height;
+                let moved = horizontal_step(&mut object.velocity_x, profile.ground_drag, dt);
+                object.x = (old_x + moved).clamp(low_x, high_x);
+                if object.x != old_x + moved {
                     object.velocity_x = 0.0;
-                    object.x = clamped;
+                }
+                let mut snow_bottom = ground_snow(screen, object.x + width * 0.5, height, snow);
+                let mut bottom = snow_bottom.unwrap_or(screen.work_area.bottom as f32);
+                let step_height = snow_step_height(object);
+                if old_bottom - bottom > step_height {
+                    // Runners cannot teleport up the side of a steep snow bank.
+                    object.x = old_x;
+                    object.velocity_x = 0.0;
+                    snow_bottom = ground_snow(screen, object.x + width * 0.5, height, snow);
+                    bottom = snow_bottom.unwrap_or(screen.work_area.bottom as f32);
+                }
+                if bottom - old_bottom > step_height {
+                    object.snow_support = None;
+                    // Keep the old elevation, then fall normally on the next tick.
+                    continue;
+                }
+                object.y = bottom - height;
+                object.velocity_y = 0.0;
+                object.snow_support = snow_bottom;
+                if snow_bottom.is_some() && (object.x - old_x).abs() > 0.1 {
+                    self.snow_loads.push(SnowLoad {
+                        x: object.x + width * 0.5,
+                        y: bottom,
+                        width,
+                        fraction: (dt * 0.04).min(0.004),
+                    });
                 }
                 continue;
             }
+            object.snow_support = None;
             let mut remaining = dt;
             while remaining > 0.0 {
                 let step = remaining.min(PHYSICS_STEP);
@@ -948,6 +1071,17 @@ impl Scene {
                 object.velocity_y =
                     (object.velocity_y + gravity * step).min(profile.terminal_speed);
                 let bottom = object.y + height;
+                let snow_contact = if !screen.busy && object.velocity_y >= 0.0 {
+                    crossed_snow(
+                        screen,
+                        height,
+                        snow,
+                        (old_x + width * 0.5, old_bottom),
+                        (object.x + width * 0.5, bottom),
+                    )
+                } else {
+                    None
+                };
                 if !screen.busy && bottom >= old_bottom && object.velocity_y >= 0.0 {
                     let margin = (width * 0.2).min(18.0);
                     let contact = surfaces
@@ -964,6 +1098,7 @@ impl Scene {
                                 || surface.right > screen.work_area.right as f32
                                 || old_bottom > surface.y + 0.01
                                 || bottom < surface.y
+                                || snow_contact.is_some_and(|(_, snow_y)| surface.y > snow_y)
                             {
                                 return None;
                             }
@@ -987,6 +1122,7 @@ impl Scene {
                         object.attached = true;
                         object.attached_visible = true;
                         object.support = Some(*surface);
+                        object.snow_support = None;
                         object.ignored_surface = None;
                         object.slide_on_support(remaining, profile);
                         landed.push(Landing {
@@ -996,8 +1132,26 @@ impl Scene {
                         break;
                     }
                 }
+                if let Some((center_x, surface)) = snow_contact {
+                    object.x = (center_x - width * 0.5).clamp(low_x, high_x);
+                    object.y = surface - height;
+                    object.velocity_y = 0.0;
+                    object.velocity_x *= profile.landing_retention * 0.55;
+                    if object.velocity_x.abs() < 0.5 {
+                        object.velocity_x = 0.0;
+                    }
+                    object.snow_support = Some(surface);
+                    self.snow_loads.push(SnowLoad {
+                        x: object.x + width * 0.5,
+                        y: surface,
+                        width,
+                        fraction: 0.08,
+                    });
+                    break;
+                }
                 if object.y >= floor {
                     object.y = floor;
+                    object.snow_support = None;
                     object.land_horizontal(
                         profile,
                         object.velocity_y,
@@ -1199,6 +1353,59 @@ impl Scene {
                 !screen.busy && (object.falling(screen) || object.reaction_left > 0.0)
             })
     }
+}
+
+fn ground_snow(screen: &Screen, center_x: f32, height: f32, snow: &[SnowProfile]) -> Option<f32> {
+    snow.iter()
+        .filter(|profile| (profile.floor - screen.work_area.bottom as f32).abs() <= 0.5)
+        .filter_map(|profile| profile.snow_surface_at(center_x))
+        .filter(|surface| surface.is_finite())
+        .min_by(f32::total_cmp)
+        .map(|surface| surface.max(screen.work_area.top as f32 + height))
+}
+
+fn snow_step_height(object: &Decoration) -> f32 {
+    (object.size().1 * 0.12).clamp(6.0, 14.0)
+}
+
+/// Sample a complete substep then refine the first descending snow contact.
+/// Starting below a bank does not teleport an airborne object to its crest.
+fn crossed_snow(
+    screen: &Screen,
+    height: f32,
+    snow: &[SnowProfile],
+    from: (f32, f32),
+    to: (f32, f32),
+) -> Option<(f32, f32)> {
+    if snow.is_empty() || to.1 < from.1 || !finite_point(from) || !finite_point(to) {
+        return None;
+    }
+    let point = |t: f32| (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
+    let mut previous_t = 0.0;
+    let mut previous_gap =
+        ground_snow(screen, from.0, height, snow).map(|surface| from.1 - surface);
+    for sample in 1..=8 {
+        let t = sample as f32 / 8.0;
+        let (x, bottom) = point(t);
+        let gap = ground_snow(screen, x, height, snow).map(|surface| bottom - surface);
+        if previous_gap.is_some_and(|gap| gap <= 0.01) && gap.is_some_and(|gap| gap >= 0.0) {
+            let (mut low, mut high) = (previous_t, t);
+            for _ in 0..10 {
+                let middle = (low + high) * 0.5;
+                let (x, bottom) = point(middle);
+                if ground_snow(screen, x, height, snow).is_some_and(|surface| bottom >= surface) {
+                    high = middle;
+                } else {
+                    low = middle;
+                }
+            }
+            let (x, _) = point(high);
+            return ground_snow(screen, x, height, snow).map(|surface| (x, surface));
+        }
+        previous_t = t;
+        previous_gap = gap;
+    }
+    None
 }
 
 fn fitting_scale(kind: PropKind, desired: i32, area: Rect) -> i32 {
@@ -2292,6 +2499,287 @@ mod tests {
         let before = scene.objects[0];
         assert!(scene.tick_with_surfaces(0.05, &[surface]).is_empty());
         assert!(scene.objects[0].x > before.x && scene.objects[0].y > before.y);
+    }
+
+    fn snow_profile(left: f32, width: f32, floor: f32, depth: f32) -> SnowProfile {
+        let mut field = crate::seasonal::Field::default();
+        field.resize(width, floor);
+        for column in 0..(width / 6.0).ceil() as usize {
+            field.deposit(column as f32 * 6.0 + 3.0, depth);
+        }
+        field.profile(left, floor).unwrap()
+    }
+
+    fn single_snow_decoration(kind: PropKind) -> Scene {
+        let mut scene = Scene::new_with_kinds(vec![screen(0, 0, 1200, 840)], 2, 41, &[kind]);
+        scene.objects[0].x = 350.0;
+        scene
+    }
+
+    #[test]
+    fn decorations_land_softly_on_snow_and_become_available_targets() {
+        for kind in [
+            PropKind::ChristmasTree,
+            PropKind::SnowGlobe,
+            PropKind::ChristmasPresents,
+            PropKind::ChristmasSleigh,
+        ] {
+            let mut scene = single_snow_decoration(kind);
+            let snow = vec![snow_profile(0.0, 1200.0, 800.0, 90.0)];
+            scene.objects[0].y = 80.0;
+            scene.objects[0].velocity_y = 1000.0;
+            let mut loads = Vec::new();
+            for _ in 0..100 {
+                assert!(scene.tick_with_snow(0.025, &[], &snow).is_empty());
+                loads.extend(scene.take_snow_loads());
+                if scene.objects[0].snow_support.is_some() {
+                    break;
+                }
+            }
+            let object = scene.objects[0];
+            let center = object.x + object.size().0 * 0.5;
+            let surface = snow[0].snow_surface_at(center).unwrap();
+            assert!(
+                (object.y + object.size().1 - surface).abs() < 0.02,
+                "{kind:?}"
+            );
+            assert_eq!(object.velocity_y, 0.0, "snow must absorb the impact");
+            assert!(!object.attached);
+            assert_eq!(loads.len(), 1);
+            assert!((loads[0].fraction - 0.08).abs() < 0.001);
+            assert!(scene.take_snow_loads().is_empty());
+            assert_eq!(scene.targets(scene.screens[0].bounds).len(), 1);
+            assert!(!scene.visible_motion());
+        }
+    }
+
+    #[test]
+    fn a_decoration_released_partly_in_snow_settles_without_falling_through() {
+        let mut scene = single_snow_decoration(PropKind::SnowGlobe);
+        let snow = vec![snow_profile(0.0, 1200.0, 800.0, 90.0)];
+        let object = scene.objects[0];
+        let (width, height) = object.size();
+        let surface = snow[0].surface_at(object.x + width * 0.5).unwrap();
+        assert!(scene.begin_drag(object.id, (object.x, object.y)));
+        scene.drag_to((object.x, surface - height + 4.0));
+        scene.end_drag();
+        scene.tick_with_snow(0.025, &[], &snow);
+        assert!(scene.objects[0].snow_support.is_some());
+        assert!((scene.objects[0].y + height - surface).abs() < 0.02);
+        let loads = scene.take_snow_loads();
+        assert_eq!(loads.len(), 1);
+        assert_eq!(loads[0].fraction, 0.08);
+        for _ in 0..100 {
+            scene.tick_with_snow(0.025, &[], &snow);
+            assert!(scene.take_snow_loads().is_empty());
+            assert!((scene.objects[0].y + height - surface).abs() < 0.02);
+        }
+    }
+
+    #[test]
+    fn towering_snow_keeps_decorations_visible_without_capping_its_depth() {
+        let monitor = screen(-1200, -500, 0, 340);
+        let mut scene = Scene::new_with_kinds(vec![monitor], 2, 45, &[PropKind::ChristmasTree]);
+        let snow = vec![snow_profile(-1200.0, 1200.0, 300.0, 1600.0)];
+        let center = scene.objects[0].x + scene.objects[0].size().0 * 0.5;
+        let depth = snow[0].depth_at(center).unwrap();
+        scene.follow_snow(&snow);
+        assert_eq!(scene.objects[0].y, monitor.work_area.top as f32);
+        scene.tick_with_snow(0.025, &[], &snow);
+        assert_eq!(scene.objects[0].y, monitor.work_area.top as f32);
+        assert_eq!(snow[0].depth_at(center), Some(depth));
+        assert!(depth > 1000.0);
+    }
+
+    #[test]
+    fn settled_snow_contacts_follow_growth_and_small_compaction_without_digging() {
+        let mut scene = single_snow_decoration(PropKind::ChristmasTree);
+        let snow = vec![snow_profile(0.0, 1200.0, 800.0, 80.0)];
+        scene.follow_snow(&snow);
+        let initial_y = scene.objects[0].y;
+        assert!(scene.objects[0].snow_support.is_some());
+        let higher = vec![snow_profile(0.0, 1200.0, 800.0, 110.0)];
+        scene.follow_snow(&higher);
+        assert!((scene.objects[0].y - initial_y + 30.0).abs() < 0.01);
+        let pressed = vec![snow_profile(0.0, 1200.0, 800.0, 106.0)];
+        scene.follow_snow(&pressed);
+        assert!((scene.objects[0].y - initial_y + 26.0).abs() < 0.01);
+        let settled_y = scene.objects[0].y;
+        for _ in 0..200 {
+            scene.tick_with_snow(0.025, &[], &pressed);
+            assert!(scene.take_snow_loads().is_empty());
+            assert!((scene.objects[0].y - settled_y).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn snow_removal_and_sharp_edges_release_objects_without_teleporting_down() {
+        let mut scene = single_snow_decoration(PropKind::SnowGlobe);
+        let snow = vec![snow_profile(0.0, 1200.0, 800.0, 90.0)];
+        scene.follow_snow(&snow);
+        let supported_y = scene.objects[0].y;
+        scene.follow_snow(&[]);
+        assert!(scene.objects[0].snow_support.is_none());
+        assert_eq!(scene.objects[0].y, supported_y);
+        scene.tick_with_snow(0.05, &[], &[]);
+        assert!(scene.objects[0].y > supported_y);
+        assert!(scene.objects[0].y < scene.objects[0].floor(&scene.screens[0]));
+        for _ in 0..100 {
+            scene.tick_with_snow(0.05, &[], &[]);
+        }
+        assert_eq!(
+            scene.objects[0].y,
+            scene.objects[0].floor(&scene.screens[0])
+        );
+
+        let edge = vec![snow_profile(0.0, 400.0, 800.0, 90.0)];
+        let width = scene.objects[0].size().0;
+        scene.objects[0].x = 398.0 - width * 0.5;
+        scene.follow_snow(&edge);
+        let before = scene.objects[0].y;
+        scene.objects[0].velocity_x = 220.0;
+        scene.tick_with_snow(0.05, &[], &edge);
+        assert!(scene.objects[0].x + width * 0.5 > 400.0);
+        assert!(scene.objects[0].snow_support.is_none());
+        assert_eq!(scene.objects[0].y, before);
+        scene.tick_with_snow(0.05, &[], &edge);
+        assert!(scene.objects[0].y > before);
+    }
+
+    #[test]
+    fn snow_following_never_moves_held_attached_or_airborne_decorations() {
+        let mut scene = single_snow_decoration(PropKind::ChristmasTree);
+        let snow = vec![snow_profile(0.0, 1200.0, 800.0, 90.0)];
+        scene.objects[0].y = 120.0;
+        scene.objects[0].velocity_y = -20.0;
+        let before = scene.objects[0].y;
+        scene.follow_snow(&snow);
+        assert_eq!(scene.objects[0].y, before);
+        assert!(scene.objects[0].snow_support.is_none());
+
+        scene.set_attached(0, true);
+        scene.follow_snow(&snow);
+        assert_eq!(scene.objects[0].y, before);
+        assert!(scene.objects[0].snow_support.is_none());
+        assert!(scene.begin_drag(0, (360.0, 140.0)));
+        scene.drag_to((370.0, 700.0));
+        let held = (scene.objects[0].x, scene.objects[0].y);
+        scene.tick_with_snow(0.1, &[], &snow);
+        scene.follow_snow(&snow);
+        assert_eq!((scene.objects[0].x, scene.objects[0].y), held);
+        assert!(scene.take_snow_loads().is_empty());
+    }
+
+    #[test]
+    fn descending_objects_hit_the_first_of_snow_and_window_supports() {
+        for (ledge_y, expect_window) in [(600.0, true), (760.0, false)] {
+            let mut scene = single_snow_decoration(PropKind::ChristmasTree);
+            let snow = vec![snow_profile(0.0, 1200.0, 800.0, 90.0)];
+            let ledge = LandingSurface {
+                key: 900,
+                left: 0.0,
+                right: 1200.0,
+                y: ledge_y,
+            };
+            scene.objects[0].y = 70.0;
+            scene.objects[0].velocity_y = 2200.0;
+            let mut window_landings = Vec::new();
+            for _ in 0..40 {
+                window_landings.extend(scene.tick_with_snow(0.025, &[ledge], &snow));
+                if scene.objects[0].attached || scene.objects[0].snow_support.is_some() {
+                    break;
+                }
+            }
+            assert_eq!(scene.objects[0].attached, expect_window);
+            assert_eq!(window_landings.len(), usize::from(expect_window));
+            assert_eq!(scene.objects[0].snow_support.is_some(), !expect_window);
+        }
+    }
+
+    #[test]
+    fn snow_profiles_use_the_objects_monitor_floor_and_desktop_center() {
+        let mut scene = Scene::new_with_kinds(
+            vec![screen(-1200, 0, 0, 840), screen(0, -500, 1200, 340)],
+            2,
+            42,
+            &[PropKind::ChristmasTree, PropKind::ChristmasTree],
+        );
+        for (index, object) in scene.objects.iter_mut().enumerate() {
+            object.screen = index;
+            object.x = if index == 0 { -800.0 } else { 400.0 };
+            object.y = object.floor(&scene.screens[index]);
+        }
+        let wrong_floor = snow_profile(-1200.0, 1200.0, 300.0, 150.0);
+        scene.follow_snow(&[wrong_floor]);
+        assert!(scene
+            .objects
+            .iter()
+            .all(|object| object.snow_support.is_none()));
+        let snow = vec![
+            snow_profile(-1200.0, 1200.0, 800.0, 90.0),
+            snow_profile(0.0, 1200.0, 300.0, 45.0),
+        ];
+        scene.follow_snow(&snow);
+        assert!((scene.objects[0].y + scene.objects[0].size().1 - 710.0).abs() < 0.01);
+        assert!((scene.objects[1].y + scene.objects[1].size().1 - 255.0).abs() < 0.01);
+        assert_eq!(scene.targets(scene.screens[0].bounds).len(), 1);
+        assert_eq!(scene.targets(scene.screens[1].bounds).len(), 1);
+    }
+
+    #[test]
+    fn sliding_decorations_press_snow_gently_but_stationary_ones_do_not() {
+        let mut scene = single_snow_decoration(PropKind::ChristmasSleigh);
+        let snow = vec![snow_profile(0.0, 1200.0, 800.0, 90.0)];
+        scene.follow_snow(&snow);
+        scene.objects[0].velocity_x = 300.0;
+        scene.tick_with_snow(0.1, &[], &snow);
+        let loads = scene.take_snow_loads();
+        assert_eq!(loads.len(), 1);
+        assert!(loads[0].fraction > 0.0 && loads[0].fraction <= 0.004);
+        assert!(scene.objects[0].snow_support.is_some());
+        scene.objects[0].velocity_x = 0.0;
+        scene.tick_with_snow(0.1, &[], &snow);
+        assert!(scene.take_snow_loads().is_empty());
+    }
+
+    #[test]
+    fn a_sliding_decoration_tracks_a_smooth_mound_instead_of_falling_through_it() {
+        let mut scene = single_snow_decoration(PropKind::ChristmasSleigh);
+        let mut field = crate::seasonal::Field::default();
+        field.resize(1200.0, 800.0);
+        field.deposit(500.0, 1200.0);
+        let snow = vec![field.profile(0.0, 800.0).unwrap()];
+        let width = scene.objects[0].size().0;
+        scene.objects[0].x = 420.0 - width * 0.5;
+        scene.follow_snow(&snow);
+        scene.objects[0].velocity_x = 110.0;
+        let before_x = scene.objects[0].x;
+        for _ in 0..80 {
+            scene.tick_with_snow(0.025, &[], &snow);
+            let object = scene.objects[0];
+            let surface = snow[0].surface_at(object.x + width * 0.5).unwrap();
+            assert!((object.y + object.size().1 - surface).abs() < 0.03);
+            assert!(object.snow_support.is_some());
+        }
+        assert!(scene.objects[0].x > before_x + 100.0);
+    }
+
+    #[test]
+    fn monitor_reorder_preserves_an_existing_snow_contact() {
+        let screens = vec![screen(-1200, 0, 0, 840), screen(0, 0, 1200, 840)];
+        let mut scene = Scene::new_with_kinds(screens.clone(), 2, 43, &[PropKind::ChristmasTree]);
+        scene.objects[0].screen = 0;
+        scene.objects[0].x = -800.0;
+        scene.objects[0].y = scene.objects[0].floor(&scene.screens[0]);
+        let snow = vec![snow_profile(-1200.0, 1200.0, 800.0, 90.0)];
+        scene.follow_snow(&snow);
+        let before = scene.objects[0];
+        scene.refresh_screens(vec![screens[1], screens[0]], 2);
+        scene.tick_with_snow(0.05, &[], &snow);
+        assert_eq!(scene.objects[0].screen, 1);
+        assert_eq!(scene.objects[0].x, before.x);
+        assert_eq!(scene.objects[0].y, before.y);
+        assert_eq!(scene.objects[0].snow_support, before.snow_support);
     }
 
     #[test]

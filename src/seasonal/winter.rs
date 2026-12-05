@@ -213,7 +213,8 @@ impl Winter {
         if self.elapsed < self.rest_until {
             return None;
         }
-        if (pet.y - self.floor).abs() > 24.0 {
+        let surface = self.floor - field.height_at(pet.x);
+        if (pet.y - self.floor).abs() > 24.0 && (pet.y - surface).abs() > 24.0 {
             let target = field.richest().unwrap_or(pet.x);
             return Some(PetRequest::at(
                 clamp_target(target, pet.width, self.width),
@@ -576,8 +577,9 @@ impl Winter {
                 ball.vx = -ball.vx;
                 ball.x = ball.x.clamp(3.0, (self.width - 3.0).max(3.0));
             }
-            if ball.y >= self.floor - 4.0 {
-                ball.y = self.floor - 3.0;
+            let surface = self.floor - field.height_at(ball.x);
+            if ball.vy >= 0.0 && ball.y >= surface - 4.0 {
+                ball.y = surface - 3.0;
                 ball.vy = 0.0;
                 ball.vx = 0.0;
                 if ball.mass > 0.0 {
@@ -923,6 +925,7 @@ mod tests {
                 facing: 1,
                 available,
                 grounded,
+                on_ledge: false,
             }),
         }
     }
@@ -964,6 +967,59 @@ mod tests {
             PetAction::Gather
         );
         assert!(field.total() < initial);
+    }
+
+    #[test]
+    fn a_pet_standing_on_deep_snow_can_gather_and_throw() {
+        let mut winter = Winter::new(41);
+        let mut field = Field::default();
+        field.resize(800.0, 420.0);
+        field.deposit(400.0, 6000.0);
+        assert!(field.height_at(400.0) > 24.0);
+        let initial = field.total();
+        let mut threw = false;
+        for _ in 0..50 {
+            let mut on_snow = input(400.0, true, true);
+            on_snow.pet.as_mut().unwrap().y = 420.0 - field.height_at(400.0);
+            let request = winter.tick(0.05, &mut field, on_snow).unwrap();
+            threw |= request.action == PetAction::Throw;
+        }
+        assert!(threw);
+        assert!((field.total() + winter.carried_snow() - initial).abs() < 0.02);
+    }
+
+    #[test]
+    fn snowballs_land_on_deep_snow_only_while_descending() {
+        for vy in [-100.0, 100.0] {
+            let mut winter = Winter::new(43);
+            let mut field = Field::default();
+            field.resize(800.0, 420.0);
+            field.deposit(400.0, 6000.0);
+            winter.tick(0.0, &mut field, input(400.0, false, false));
+            let initial = field.total();
+            let surface = 420.0 - field.height_at(400.0);
+            winter.snowballs.push(Snowball {
+                id: 1,
+                x: 400.0,
+                y: surface - 3.0,
+                vx: 0.0,
+                vy,
+                mass: 2.0,
+                splash: 0.0,
+                manual: false,
+            });
+            winter.tick_snowballs(0.01, &mut field);
+            let ball = winter.snowballs[0];
+            if vy > 0.0 {
+                assert_eq!(ball.mass, 0.0);
+                assert_eq!(ball.y, surface - 3.0);
+                assert!((field.total() - initial - 2.0).abs() < 0.02);
+            } else {
+                assert_eq!(ball.mass, 2.0);
+                assert!(ball.y < surface - 3.0);
+                assert_eq!(field.total(), initial);
+            }
+        }
     }
 
     #[test]

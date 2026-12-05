@@ -167,6 +167,7 @@ const NO_PARTICLE: Particle = Particle {
 
 pub struct Brain {
     bounds: Bounds,
+    snow_profile: Option<crate::seasonal::SnowProfile>,
     unit: f32,
     width: f32,
     height: f32,
@@ -324,6 +325,7 @@ impl Brain {
         };
         let mut brain = Brain {
             bounds,
+            snow_profile: None,
             unit,
             width,
             height,
@@ -475,6 +477,7 @@ impl Brain {
         self.notice(dt);
 
         let grounded = !matches!(self.state, State::Held | State::Fall) && self.wall == 0;
+        let previous_floor = self.floor_y();
         if grounded && !self.on_seasonal_ride() && (self.y - self.ground_y()).abs() > 0.5 {
             self.drop_off(false);
         }
@@ -505,6 +508,7 @@ impl Brain {
             self.x = self.x.clamp(low, high);
         }
 
+        self.follow_snow_floor(previous_floor);
         self.tick_props(dt);
         self.tick_particles(dt, self.x - before.0, self.y - before.1);
         self.refresh();
@@ -512,9 +516,39 @@ impl Brain {
 
     // ---- what the outside world does to the pet ----
 
+    /// Update the local snow surface independently of one-way window ledges.
+    /// Small settling and slopes carry a grounded pet; a removed drift lets him fall.
+    pub fn set_snow_profile(&mut self, profile: Option<crate::seasonal::SnowProfile>) {
+        let previous_floor = self.floor_y();
+        self.snow_profile = profile.filter(|profile| {
+            (profile.floor - self.bounds.floor).abs() < 0.5
+                && profile.covers(self.x + self.width * 0.5)
+        });
+        self.follow_snow_floor(previous_floor);
+        self.refresh();
+    }
+
+    fn follow_snow_floor(&mut self, previous_floor: f32) {
+        if self.support.is_some()
+            || self.wall != 0
+            || matches!(self.state, State::Held | State::Fall)
+            || self.on_seasonal_ride()
+            || (self.y - previous_floor).abs() > 0.5
+        {
+            return;
+        }
+        let next = self.floor_y();
+        if next - self.y > 12.0_f32.max(self.unit * 2.0) {
+            self.drop_off(false);
+        } else {
+            self.y = next;
+        }
+    }
+
     /// The screen changed size or the taskbar moved.
     pub fn set_bounds(&mut self, bounds: Bounds) {
         self.bounds = bounds;
+        self.snow_profile = None;
         self.x = self.x.clamp(bounds.left, self.right_edge());
         self.keep_ledges_that_fit();
         self.check_support();
@@ -727,7 +761,13 @@ impl Brain {
 
     /// Where the top of his box is when he stands on the floor.
     fn floor_y(&self) -> f32 {
-        self.bounds.floor - self.height
+        let surface = self
+            .snow_profile
+            .as_ref()
+            .filter(|profile| (profile.floor - self.bounds.floor).abs() < 0.5)
+            .and_then(|profile| profile.surface_at(self.x + self.width * 0.5))
+            .unwrap_or(self.bounds.floor);
+        (surface - self.height).max(self.bounds.top)
     }
 
     fn ground_y(&self) -> f32 {
@@ -877,9 +917,13 @@ impl Brain {
 
         // Ledges only catch him on the way down, so he can jump up through one.
         let mut landing: Option<Ledge> = None;
+        let snow_floor = self.floor_y();
         if self.vy > 0.0 {
             for ledge in &self.ledges[..self.ledge_count] {
                 let level = ledge.y - self.height;
+                if level > snow_floor + 0.01 {
+                    continue;
+                }
                 let ignored = self.air_ignore.is_some_and(|y| (y - ledge.y).abs() < 0.5);
                 let crossed = before <= level + 0.01 && self.y >= level;
                 let (low, high) = self.lane_of(ledge);
@@ -1289,6 +1333,15 @@ impl Brain {
         };
         view.hat = wears_hat;
         view.headphones = self.music;
+        view.snowball = if self.act == Some(Act::Seasonal(crate::seasonal::PetAction::SnowRide))
+            && self.state == State::Act
+        {
+            1 + (self.act_t / 0.12) as u8 % 4
+        } else {
+            0
+        };
+        view.leaf_crown = self.act == Some(Act::Seasonal(crate::seasonal::PetAction::Royal))
+            && self.state == State::Act;
         view.particles = specks;
     }
 }

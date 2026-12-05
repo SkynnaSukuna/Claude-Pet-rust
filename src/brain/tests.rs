@@ -3376,6 +3376,119 @@ fn film() {
     }
 }
 
+fn snow_test_field() -> crate::seasonal::Field {
+    let mut field = crate::seasonal::Field::default();
+    field.resize(800.0, 600.0);
+    for x in (0..800).step_by(6) {
+        field.deposit(x as f32, 30.0 + x as f32 * 0.035);
+    }
+    field
+}
+
+#[test]
+fn snow_profile_carries_the_pet_over_slopes_and_small_settling() {
+    let mut brain = make_brain(91);
+    stand_at(&mut brain, 220.0);
+    let mut field = snow_test_field();
+    brain.set_snow_profile(field.profile(0.0, 600.0));
+    assert_eq!(brain.y, brain.floor_y());
+    assert!(brain.y < BOUNDS.floor - brain.height - 25.0);
+    brain.state = State::Walk;
+    brain.state_left = 10.0;
+    brain.facing = 1;
+    brain.target_x = None;
+    brain.gait = Gait::Walk;
+    for _ in 0..90 {
+        brain.tick(FRAME, &day());
+        assert_ne!(brain.state, State::Fall);
+        assert!((brain.y - brain.floor_y()).abs() < 0.001);
+    }
+    let before = brain.y;
+    let center = brain.x + brain.width * 0.5;
+    field.press(center, brain.width * 0.34, 0.08);
+    brain.set_snow_profile(field.profile(0.0, 600.0));
+    assert_ne!(brain.state, State::Fall);
+    assert!(brain.y >= before && brain.y - before <= 3.01);
+    assert_eq!(brain.y, brain.floor_y());
+    brain.set_snow_profile(None);
+    assert_eq!(brain.state, State::Fall);
+    assert!(run_until(&mut brain, 3.0, &day(), |brain| brain.state != State::Fall));
+    assert_eq!(brain.y, BOUNDS.floor - brain.height);
+}
+
+#[test]
+fn falling_pet_lands_on_snow_and_held_or_window_pet_is_not_teleported() {
+    let mut brain = make_brain(92);
+    stand_at(&mut brain, 300.0);
+    let field = snow_test_field();
+    brain.set_snow_profile(field.profile(0.0, 600.0));
+    brain.state = State::Fall;
+    brain.air = Air::Drop;
+    brain.y -= 100.0;
+    brain.vy = 120.0;
+    assert!(run_until(&mut brain, 3.0, &day(), |brain| brain.state != State::Fall));
+    assert_eq!(brain.y, brain.floor_y());
+    assert!(brain.y + brain.height < 580.0);
+    brain.grab();
+    let held_y = brain.y;
+    brain.set_snow_profile(None);
+    assert_eq!(brain.y, held_y);
+    assert_eq!(brain.state, State::Held);
+    brain.state = State::Idle;
+    brain.support = Some(SHELF);
+    brain.y = SHELF.y - brain.height;
+    let shelf_y = brain.y;
+    brain.set_snow_profile(field.profile(0.0, 600.0));
+    assert_eq!(brain.y, shelf_y);
+    assert_eq!(brain.support, Some(SHELF));
+}
+
+#[test]
+fn snow_profile_offsets_and_top_of_viewport_do_not_limit_stored_snow() {
+    let mut brain = Brain::new(
+        Bounds {
+            left: -900.0,
+            right: -100.0,
+            top: -200.0,
+            floor: 600.0,
+        },
+        3.0,
+        93,
+    );
+    let mut field = snow_test_field();
+    brain.set_snow_profile(field.profile(-900.0, 600.0));
+    assert!(brain.y < 600.0 - brain.height);
+    field.deposit(400.0, 10_000_000.0);
+    let total = field.total();
+    brain.set_snow_profile(field.profile(-900.0, 600.0));
+    assert_eq!(brain.y, -200.0);
+    assert_eq!(field.total(), total);
+}
+
+#[test]
+fn slow_snow_settling_does_not_cancel_an_active_christmas_visit() {
+    let mut brain = make_brain(94);
+    brain.set_christmas(true);
+    let mut gift = christmas_target(2, PropKind::ChristmasPresents, 240.0, 480.0);
+    brain.set_christmas_targets(&[gift]);
+    let stand_x = gift.x - brain.width + 2.0 * brain.unit;
+    stand_at(&mut brain, stand_x);
+    brain.christmas_wait = 0.0;
+    assert!(brain.seek_christmas());
+    for _ in 0..30 {
+        gift.y -= 0.25;
+        brain.set_christmas_targets(&[gift]);
+        assert!(
+            matches!(brain.goal, Goal::Christmas(2))
+                || matches!(brain.act, Some(Act::Christmas(2)))
+        );
+    }
+    gift.y -= 100.0;
+    brain.set_christmas_targets(&[gift]);
+    assert!(!matches!(brain.goal, Goal::Christmas(_)));
+    assert!(!matches!(brain.act, Some(Act::Christmas(_))));
+}
+
 #[test]
 fn update_notice_waits_for_existing_speech_and_does_not_replace_the_pets_activity() {
     let mut brain = make_brain(77);

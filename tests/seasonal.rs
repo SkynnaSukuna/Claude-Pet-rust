@@ -31,19 +31,37 @@ fn check_scene(season: Season) {
     let mut near_gather = 0;
     let mut supported_ride = 0;
     let mut jumping = 0;
+    let mut snow_supported = 0;
     scene.field.resize(1100.0, 650.0);
     // A real pre-existing ground coating, not an imaginary mode inventory.
     for x in (0..1100).step_by(24) {
-        scene.field.deposit(x as f32, 42.0);
+        scene.field.deposit(
+            x as f32,
+            if season == Season::Winter {
+                240.0
+            } else {
+                42.0
+            },
+        );
     }
     for _ in 0..18_000 {
         let dt = 0.02;
+        if season == Season::Winter {
+            brain.set_snow_profile(scene.field.profile(0.0, 650.0));
+        }
         brain.tick(dt, &senses);
-        weather.tick(dt, 1100, 650);
-        for &x in weather.landings() {
-            scene.deposit(x);
+        weather.tick_with_field(dt, 1100, 650, &[], &scene.field);
+        for landing in weather.landing_amounts() {
+            scene.field.deposit(landing.x, landing.amount);
         }
         let pet = brain.seasonal_pet();
+        if season == Season::Winter
+            && pet.grounded
+            && scene.field.height_at(pet.x) > 24.0
+            && (pet.y - (650.0 - scene.field.height_at(pet.x))).abs() < 1.0
+        {
+            snow_supported += 1;
+        }
         let request = scene.tick(
             dt,
             Input {
@@ -101,10 +119,13 @@ fn check_scene(season: Season) {
                 "no autumn landing cheer: {actions:?}"
             );
         }
-        Season::Winter => assert!(
-            actions.contains(&PetAction::Throw) || actions.contains(&PetAction::Build),
-            "no winter crafting: {actions:?}"
-        ),
+        Season::Winter => {
+            assert!(snow_supported > 20, "pet did not stay on deep snow");
+            assert!(
+                actions.contains(&PetAction::Throw) || actions.contains(&PetAction::Build),
+                "no winter crafting: {actions:?}"
+            );
+        }
         Season::Off => unreachable!(),
     }
     let mut pixels = vec![0; 1100 * 700];
@@ -137,6 +158,7 @@ fn spring_and_summer_toys_require_an_authorized_left_press() {
                 facing: 1,
                 available: true,
                 grounded: true,
+                on_ledge: false,
             }),
         };
         let held = Pointer {
@@ -209,6 +231,7 @@ fn summer_ride_requests_fit_a_large_pet_on_a_narrow_work_area() {
             facing: 1,
             available: true,
             grounded: true,
+            on_ledge: false,
         };
         let mut elevated = false;
         let mut exited = false;
@@ -264,6 +287,7 @@ fn summer_airborne_pet_returns_to_the_boarding_point() {
         facing: 1,
         available: true,
         grounded: true,
+        on_ledge: false,
     };
     let input = |pet, pointer| Input {
         width: 1200.0,

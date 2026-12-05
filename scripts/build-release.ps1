@@ -93,7 +93,12 @@ try {
 
     $null = New-Item -ItemType Directory -Path $dist -Force
     $exe = Join-Path $dist 'clawdpet.exe'
-    Copy-Item -LiteralPath $binary -Destination $exe -Force
+    # Leave an identical executable in place so repackaging also works while it is running.
+    if (-not (Test-Path -LiteralPath $exe -PathType Leaf) -or
+        (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash -ne
+        (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash) {
+        Copy-Item -LiteralPath $binary -Destination $exe -Force
+    }
     $runtime = [ordered]@{ 'clawdpet.exe' = $exe; 'THIRD_PARTY_NOTICES.md' = $source['THIRD_PARTY_NOTICES.md'] }
     foreach ($name in $licenseNames) { $runtime[$name] = $source[$name] }
     $runtimeZip = Join-Path $dist "clawdpet-$version-windows-x64.zip"

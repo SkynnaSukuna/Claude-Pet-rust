@@ -7,7 +7,9 @@ impl Brain {
     pub(super) fn on_seasonal_ride(&self) -> bool {
         matches!(
             self.act,
-            Some(Act::Seasonal(PetAction::Swing | PetAction::Slide))
+            Some(Act::Seasonal(
+                PetAction::Swing | PetAction::Slide | PetAction::SnowRide
+            ))
         ) && self.state == State::Act
     }
 
@@ -29,6 +31,7 @@ impl Brain {
             facing: self.facing,
             available: !busy && self.state != State::Held && (self.calm() || participating),
             grounded: !matches!(self.state, State::Held | State::Fall) && self.wall == 0,
+            on_ledge: self.support.is_some(),
         }
     }
 
@@ -40,6 +43,30 @@ impl Brain {
             return;
         };
         if !request.x.is_finite() || !request.y.is_finite() || !self.seasonal_pet().available {
+            return;
+        }
+        // A cleaner catches the body where it actually stands; it never asks
+        // the pet to walk into the moving ball or teleports him off a ledge.
+        if request.action == PetAction::SnowRide {
+            if self.support.is_some() || !self.seasonal_pet().grounded {
+                return;
+            }
+            if !self.on_seasonal_ride()
+                && ((request.x - self.seasonal_pet().x).abs() > self.width * 0.75
+                    || (request.y - self.seasonal_pet().y).abs() > 24.0)
+            {
+                return;
+            }
+            if self.act != Some(Act::Seasonal(PetAction::SnowRide)) {
+                self.seasonal_arrive(PetAction::SnowRide);
+            }
+            let (left, right) = self.lane();
+            self.x = (request.x - self.width * 0.5).clamp(left, right);
+            self.y = (request.y - self.height).clamp(self.bounds.top, self.floor_y());
+            self.facing = 1;
+            self.state_left = 2.0;
+            self.seasonal_request = Some(request);
+            self.refresh();
             return;
         }
         let previous = self.seasonal_request;
@@ -54,6 +81,15 @@ impl Brain {
                 self.y = (request.y - self.height).clamp(self.bounds.top, self.floor_y());
                 self.state_left = 2.0;
                 self.refresh();
+                return;
+            }
+            if self.act == Some(Act::Seasonal(PetAction::SnowRide))
+                && request.action == PetAction::SnowEscape
+            {
+                self.act = None;
+                self.y = self.floor_y();
+                self.seasonal_request = Some(request);
+                self.seasonal_arrive(PetAction::SnowEscape);
                 return;
             }
             self.cancel_seasonal();
@@ -114,12 +150,20 @@ impl Brain {
         if self.on_seasonal_ride() {
             self.act = None;
             self.drop_off(false);
+        } else if matches!(
+            self.act,
+            Some(Act::Seasonal(
+                PetAction::SnowEscape | PetAction::Tribute | PetAction::SkyWatch | PetAction::Royal
+            ))
+        ) {
+            self.idle(0.4, 0.8);
         } else if matches!(self.goal, Goal::Seasonal(_)) {
             self.idle(0.3, 0.6);
         }
         if self.state != State::Fall && self.act != Some(Act::Crouch) {
             self.seasonal_jump = false;
         }
+        self.refresh();
     }
 
     pub(super) fn seasonal_arrive(&mut self, action: PetAction) {
@@ -200,6 +244,91 @@ mod tests {
             22,
         )
     }
+    #[test]
+    fn cleaner_ride_moves_the_real_body_and_hands_off_to_recovery() {
+        let mut brain = pet();
+        brain.idle(10.0, 10.0);
+        let senses = Senses {
+            hour: 12,
+            ..Senses::default()
+        };
+        let start = brain.seasonal_pet();
+        brain.request_seasonal(Some(PetRequest::at(start.x, start.y, PetAction::SnowRide)));
+        assert!(brain.on_seasonal_ride());
+        assert_ne!(brain.view().snowball, 0);
+        for i in 0..60 {
+            brain.tick(0.05, &senses);
+            brain.request_seasonal(Some(PetRequest::at(
+                start.x + i as f32 * 2.0,
+                start.y,
+                PetAction::SnowRide,
+            )));
+        }
+        assert!((brain.seasonal_pet().x - start.x - 118.0).abs() < 0.1);
+        let now = brain.seasonal_pet();
+        brain.request_seasonal(Some(PetRequest::at(now.x, now.y, PetAction::SnowEscape)));
+        assert_eq!(brain.act, Some(Act::Seasonal(PetAction::SnowEscape)));
+        assert!(!brain.on_seasonal_ride());
+        assert_eq!(brain.view().snowball, 0);
+        assert!(brain.seasonal_pet().grounded);
+        brain.cancel_seasonal();
+        assert_eq!(brain.state, State::Idle);
+    }
+
+    #[test]
+    fn low_window_support_is_exposed_and_cannot_board_a_snowball() {
+        let mut brain = pet();
+        brain.idle(10.0, 10.0);
+        let ledge = crate::brain::Ledge {
+            left: 0.0,
+            right: 900.0,
+            y: 590.0,
+        };
+        brain.set_ledges(&[ledge]);
+        brain.y = ledge.y - brain.height;
+        brain.support = Some(ledge);
+        let pet = brain.seasonal_pet();
+        assert!(pet.grounded && pet.on_ledge && pet.available);
+        let before = brain.position();
+        brain.request_seasonal(Some(PetRequest::at(pet.x, pet.y, PetAction::SnowRide)));
+        assert_eq!(brain.position(), before);
+        assert!(!brain.on_seasonal_ride());
+        assert_eq!(brain.view().snowball, 0);
+    }
+
+    #[test]
+    fn grabbing_and_work_interrupt_snow_and_crown_without_stale_costumes() {
+        for action in [PetAction::SnowRide, PetAction::Royal, PetAction::Tribute] {
+            let mut brain = pet();
+            brain.idle(10.0, 10.0);
+            let pet = brain.seasonal_pet();
+            brain.request_seasonal(Some(PetRequest::at(pet.x, pet.y, action)));
+            brain.grab();
+            let position = brain.position();
+            brain.request_seasonal(Some(PetRequest::at(100.0, 600.0, action)));
+            assert_eq!(brain.position(), position);
+            assert_eq!(brain.state, State::Held);
+            assert_eq!(brain.view().snowball, 0);
+            assert!(!brain.view().leaf_crown);
+
+            let mut brain = self::pet();
+            brain.idle(10.0, 10.0);
+            let pet = brain.seasonal_pet();
+            brain.request_seasonal(Some(PetRequest::at(pet.x, pet.y, action)));
+            brain.tick(
+                0.05,
+                &Senses {
+                    hour: 12,
+                    dsh_working: true,
+                    ..Senses::default()
+                },
+            );
+            assert_eq!(brain.act, Some(Act::Laptop));
+            assert_eq!(brain.view().snowball, 0);
+            assert!(!brain.view().leaf_crown);
+        }
+    }
+
     #[test]
     fn seasonal_walk_and_jump_use_the_real_body_and_gravity() {
         let mut brain = pet();

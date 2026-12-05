@@ -167,6 +167,12 @@ impl Act {
             Act::Seasonal(
                 crate::seasonal::PetAction::Swing | crate::seasonal::PetAction::Slide,
             ) => (12.0, 12.0),
+            Act::Seasonal(
+                crate::seasonal::PetAction::Tribute
+                | crate::seasonal::PetAction::SkyWatch
+                | crate::seasonal::PetAction::Royal,
+            ) => (10.0, 10.0),
+            Act::Seasonal(crate::seasonal::PetAction::SnowEscape) => (1.8, 1.8),
             Act::Seasonal(crate::seasonal::PetAction::Sad) => (0.85, 0.85),
             Act::Seasonal(_) => (1.3, 1.3),
             Act::Open => (2.4, 2.4),

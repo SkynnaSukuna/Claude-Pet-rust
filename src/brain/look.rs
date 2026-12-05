@@ -530,6 +530,27 @@ impl Brain {
                         Look::of(Pose::Happy).item(Item::Wand, (step(0.25) % 2) as u8)
                     }
                     PetAction::Sad => Look::front(Pose::Sad).mouth(Mouth::Small),
+                    PetAction::SnowRide => rolled(Pose::Surprised, step(0.12), 1, 0, 0),
+                    PetAction::SnowEscape => Look::front(if t < 0.9 {
+                        self.flick(0.13, Pose::DizzyA, Pose::DizzyB)
+                    } else {
+                        Pose::Happy
+                    }),
+                    PetAction::Tribute => Look::front(if (1.0..2.1).contains(&t) {
+                        Pose::Bow
+                    } else if (3.0..5.5).contains(&t) {
+                        self.flick(0.18, Pose::WaveA, Pose::WaveB)
+                    } else {
+                        Pose::Wink
+                    }),
+                    PetAction::SkyWatch => Look::front(Pose::LookUp).mouth(Mouth::Small),
+                    PetAction::Royal => Look::front(if t < 1.2 {
+                        Pose::Surprised
+                    } else if t < 2.5 {
+                        Pose::Bow
+                    } else {
+                        Pose::Happy
+                    }),
                 }
             }
             Act::Kick => Look::of(if dir > 0 { Pose::KickR } else { Pose::KickL }).eye(dir),

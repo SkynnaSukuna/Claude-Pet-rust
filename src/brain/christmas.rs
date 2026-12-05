@@ -47,7 +47,7 @@ impl Brain {
                     old.id != new.id
                         || old.kind != new.kind
                         || old.x != new.x
-                        || old.y != new.y
+                        || (old.y - new.y).abs() > self.unit.max(1.0)
                         || old.width != new.width
                         || old.height != new.height
                 }
@@ -97,8 +97,16 @@ impl Brain {
             return false;
         }
         let reach = 2.0 * self.unit;
-        let head = self.ground_y();
-        let feet = head + self.height;
+        let feet = if self.support.is_none() {
+            self.snow_profile
+                .as_ref()
+                .and_then(|profile| profile.surface_at(target.x + target.width * 0.5))
+                .map(|surface| surface.max(self.bounds.top + self.height))
+                .unwrap_or(self.ground_y() + self.height)
+        } else {
+            self.ground_y() + self.height
+        };
+        let head = feet - self.height;
         let (left, right) = self.lane();
         target.y + target.height >= head - reach
             && target.y <= feet + reach

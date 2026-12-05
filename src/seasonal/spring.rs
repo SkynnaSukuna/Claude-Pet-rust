@@ -986,6 +986,7 @@ mod tests {
             facing: 1,
             available: true,
             grounded: true,
+            on_ledge: false,
         }
     }
 

@@ -913,6 +913,14 @@ impl App {
         self.brain.set_christmas_targets(&targets);
     }
 
+    fn sync_snow_support(&mut self) {
+        self.brain
+            .set_snow_profile(self.weather.snow_profile(self.area));
+        self.christmas_scene
+            .follow_snow(&self.weather.snow_profiles());
+        self.sync_brain_christmas_screen();
+    }
+
     fn update_christmas_gravity(&mut self, dt: f32) {
         if self.brain.christmas() {
             let supports = system::window_ledge_surfaces(
@@ -931,7 +939,8 @@ impl App {
                 })
                 .collect();
             let before = self.christmas_scene.objects().len();
-            for landing in self.christmas_scene.tick_with_surfaces(dt, &surfaces) {
+            let snow = self.weather.snow_profiles();
+            for landing in self.christmas_scene.tick_with_snow(dt, &surfaces, &snow) {
                 let Some(host) = supports
                     .iter()
                     .find(|support| host_key(support.hwnd) == landing.surface)
@@ -1084,6 +1093,7 @@ impl App {
         for &strength in &self.beats {
             self.brain.beat(strength);
         }
+        self.sync_snow_support();
         self.brain.tick(dt, &senses);
         while let Some(event) = self.brain.take_christmas_event() {
             let reward = if event.action == ChristmasAction::OpenPresent {
@@ -1177,9 +1187,15 @@ impl App {
         } else {
             Some(self.brain.seasonal_pet())
         };
-        let request = self
-            .weather
-            .tick(dt, self.christmas_scene.screens(), pointer, pet);
+        let snow_loads = self.christmas_scene.take_snow_loads();
+        let request = self.weather.tick_with_loads(
+            dt,
+            self.christmas_scene.screens(),
+            pointer,
+            pet,
+            &snow_loads,
+        );
+        self.sync_snow_support();
         self.weather.place_below(self.pet.hwnd);
         self.brain.request_seasonal(request);
         let available: Vec<_> = self

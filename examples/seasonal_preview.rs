@@ -2,7 +2,9 @@
 //! `cargo run --example seasonal_preview -- target/seasonal-preview`
 use clawdpet::brain::{Bounds, Brain, Senses};
 use clawdpet::seasonal::{Canvas as PixelCanvas, Input, PetAction, Scene};
-use clawdpet::seasons::{ParticleKind, Season, Weather};
+#[cfg(not(windows))]
+use clawdpet::seasons::ParticleKind;
+use clawdpet::seasons::{Season, Weather};
 use clawdpet::sprites::{self, Canvas};
 use std::io::Write;
 
@@ -51,10 +53,13 @@ fn main() -> std::io::Result<()> {
         let mut final_time = 0.0;
         for tick in 0..8500 {
             let dt = 0.02;
+            if season == Season::Winter {
+                brain.set_snow_profile(scene.field.profile(0.0, floor));
+            }
             brain.tick(dt, &senses);
-            weather.tick(dt, width as u32, floor as u32);
-            for &x in weather.landings() {
-                scene.deposit(x);
+            weather.tick_with_field(dt, width as u32, floor as u32, &[], &scene.field);
+            for landing in weather.landing_amounts() {
+                scene.field.deposit(landing.x, landing.amount);
             }
             let pet = brain.seasonal_pet();
             let request = scene.tick(
@@ -81,6 +86,9 @@ fn main() -> std::io::Result<()> {
                 interesting = true;
                 tail = if season == Season::Autumn { 8 } else { 20 };
             }
+            if season == Season::Winter {
+                brain.set_snow_profile(scene.field.profile(0.0, floor));
+            }
             brain.request_seasonal(request);
             if interesting {
                 tail -= 1;
@@ -94,6 +102,9 @@ fn main() -> std::io::Result<()> {
                 };
                 snapshot = vec![background; width * height];
                 scene.draw(&mut snapshot, width);
+                #[cfg(windows)]
+                clawdpet::win::weather::draw_weather(&mut snapshot, width, &weather);
+                #[cfg(not(windows))]
                 {
                     let mut art = PixelCanvas {
                         pixels: &mut snapshot,
