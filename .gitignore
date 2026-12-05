@@ -1,0 +1,19 @@
+# Cargo outputs and prepared release artifacts
+/target*/
+/dist/
+/*.exe
+
+# Local diagnostics and recovery data
+/.dsh-permissions-recovery*/
+/.acl-recovery-report/
+*.log
+*.dmp
+
+# Optional documentation tools and editors
+.venv/
+__pycache__/
+*.py[cod]
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

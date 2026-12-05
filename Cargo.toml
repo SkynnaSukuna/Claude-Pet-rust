@@ -1,0 +1,54 @@
+[package]
+name = "clawdpet"
+version = "0.2.2"
+edition = "2021"
+description = "A small pixel pet that lives on the Windows desktop."
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "clawdpet"
+path = "src/main.rs"
+
+# The only dependency: Microsoft's bindings to Windows itself.
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.61"
+features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Media_Control",
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_Multimedia",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Power",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_System_Variant",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

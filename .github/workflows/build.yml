@@ -1,0 +1,82 @@
+name: Windows build
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Test and package Windows x64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+      - name: Check formatting and Clippy
+        shell: pwsh
+        run: |
+          cargo fmt --all -- --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --locked --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Test, build and package
+        shell: pwsh
+        run: ./scripts/build-release.ps1
+      - name: Upload executable, packages and checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: clawdpet-windows-x64
+          path: |
+            dist/clawdpet.exe
+            dist/clawdpet-*-windows-x64.zip
+            dist/Claude-Pet-rust-*-source.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Update latest prerelease
+    needs: build
+    if: >-
+      github.ref_type == 'branch' &&
+      github.ref_name == github.event.repository.default_branch &&
+      ((github.event_name == 'push' && (github.ref_name == 'main' || github.ref_name == 'master')) ||
+       github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: clawdpet-windows-x64
+          path: dist
+      - name: Publish this fork's latest build
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          cp RELEASE_NOTES.md release-notes.md
+          printf '\nBuild commit: https://github.com/%s/commit/%s\n' "$REPOSITORY" "$COMMIT_SHA" >> release-notes.md
+          if ! gh release view latest-build --repo "$REPOSITORY" >/dev/null 2>&1; then
+            gh release create latest-build --repo "$REPOSITORY" --prerelease \
+              --title "Latest build — Windows x64" --target "$COMMIT_SHA" --notes-file release-notes.md
+          fi
+          gh release upload latest-build dist/* --repo "$REPOSITORY" --clobber
+          gh release edit latest-build --repo "$REPOSITORY" --prerelease \
+            --title "Latest build — Windows x64" --notes-file release-notes.md
+          gh api --method PATCH "repos/$REPOSITORY/git/refs/tags/latest-build" \
+            -f sha="$COMMIT_SHA" -F force=true
